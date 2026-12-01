@@ -29,7 +29,6 @@ from robots.rl.envs import get_env_spec, primitive_owner
 from robots.rl.geometry import NATIVE_SIZE
 from robots.rl.perception import RecordedPerception
 from robots.rl.units import (
-    CAMERAS,
     CENTIMETERS,
     EPISODE_CONTRACT_VERSION,
     argument_hint,
@@ -164,6 +163,9 @@ def _compact_action_result(
         val = full.get(key)
         if val is not None:
             item[key] = val
+    if "grasp_status" in full:
+        item["grasp_status"] = full["grasp_status"]
+        item["opening"] = full["opening"]
     return item
 
 
@@ -243,9 +245,7 @@ class ActionBatch:
                 reason = "terminated" if result.data.get("terminated") else "truncated"
             elif result.data.get("status") == "error":
                 reason = (
-                    result.data.get("error")
-                    or result.data.get("reason")
-                    or "error"
+                    result.data.get("error") or result.data.get("reason") or "error"
                 )
             elif result.data.get("status") == "partial":
                 partial_reason = result.data.get("reason")
@@ -568,7 +568,10 @@ class RLToolkit(Toolkit):
                 if isinstance(jaw, Mapping):
                     for arm, value in jaw.items():
                         if isinstance(state.get(arm), Mapping):
-                            state[arm] = {**state[arm], "jaw_mm": round(float(value), 1)}
+                            state[arm] = {
+                                **state[arm],
+                                "jaw_mm": round(float(value), 1),
+                            }
                 elif jaw is not None:
                     state["jaw_mm"] = round(float(jaw), 1)
                     state.pop("finger_gap_m", None)

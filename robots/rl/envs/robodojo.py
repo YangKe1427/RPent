@@ -25,10 +25,10 @@ from scipy.spatial.transform import Rotation
 
 from robots.rl.geometry import Coordinates, pose_matrix, rpy_of
 from robots.rl.perception import RecordedPerception
-from robots.robodojo.access import CAMERAS
+from robots.robodojo.access import CAMERAS, public_episode_budget
 from robots.robodojo.primitives import RoboDojoPrimitives as NativePrimitives
 from robots.robodojo.tools import _world_from_depth
-from rpent.tools import ToolResult, tool
+from rpent.tools import ToolResult
 from rpent.tools.toolkit import ToolCancelled
 from rpent.utils.transforms import quaternion_wxyz
 
@@ -130,8 +130,7 @@ class RoboDojoRLPrimitives(RecordedPerception):
         del state
         terminated = self.native_success()
         truncated = not terminated and (
-            bool(self.env.episode_ended)
-            or self.env_steps >= self._max_episode_steps
+            bool(self.env.episode_ended) or self.env_steps >= self._max_episode_steps
         )
         return {"terminated": terminated, "truncated": truncated}
 
@@ -160,7 +159,12 @@ class RoboDojoRLPrimitives(RecordedPerception):
         status = self._native_call(self.env.get_status)
         self.env_steps = int(status["step"])
         motion = self._native_call(self.env.get_motion_state)
-        result: dict[str, Any] = {"env_steps": self.env_steps}
+        budget = public_episode_budget(status)
+        result: dict[str, Any] = {
+            "env_steps": self.env_steps,
+            "step_limit": budget["step_limit"],
+            "remaining_steps": budget["remaining_steps"],
+        }
         for arm in ("left", "right"):
             xyz, rotation = self._pose(arm, motion)
             result[arm] = {
@@ -220,6 +224,11 @@ class RoboDojoRLPrimitives(RecordedPerception):
             if orientation_rpy is None
             else Rotation.from_euler("xyz", orientation_rpy).as_matrix()
         )
+        translation = np.linalg.norm(target - current_xyz)
+        rotation_change = Rotation.from_matrix(
+            rotation @ current_rotation.T
+        ).magnitude()
+        substeps = 10 if translation <= 0.03 and rotation_change <= 0.1 else 25
         native_rotation = self.coordinates.world_orientation(rotation)
         native_xyz = self.coordinates.world_position(target)
         cal = self.calibration["tools"][arm]
@@ -230,6 +239,7 @@ class RoboDojoRLPrimitives(RecordedPerception):
             arm=arm,
             xyz=native_xyz.tolist(),
             quat=quaternion_wxyz(Rotation.from_matrix(native_rotation)).tolist(),
+            substeps=substeps,
         )
         stop_reason = result.data.get("stop_reason")
         if stop_reason == "cancelled":
@@ -267,21 +277,25 @@ class RoboDojoRLPrimitives(RecordedPerception):
         result = self._native_call(self.native.set_gripper, arm=arm, val=opening)
         if not self._check_execution(result):
             return result
-        measured = float(
-            self._native_call(self.env.get_motion_state)[f"{arm}_gripper"]
-        )
-        status = (
-            "error"
-            if result.data.get("error")
-            else "reached"
-            if abs(measured - opening) <= 0.05
-            else "partial"
-        )
+        measured = float(self._native_call(self.env.get_motion_state)[f"{arm}_gripper"])
         result.data.update(
             arm=arm,
             opening=round(measured, 3),
             opening_error=round(float(opening - measured), 3),
-            status=status,
-            **({"reason": "opening_differs"} if status == "partial" else {}),
         )
+        if result.data.get("error"):
+            result.data["status"] = "error"
+        elif not result.data["completed"]:
+            result.data.update(status="partial", reason=result.data["stop_reason"])
+        elif abs(measured - opening) <= 0.05:
+            result.data["status"] = "reached"
+        else:
+            result.data.update(status="partial", reason="opening_differs")
+        if (
+            opening == 0
+            and result.data["completed"]
+            and result.data["stop_reason"] == "completed"
+            and result.data["status"] != "error"
+        ):
+            result.data["grasp_status"] = "unverified"
         return result
