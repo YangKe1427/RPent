@@ -137,19 +137,27 @@ def episode_status(step: int, step_limit: int, verdict: bool | None) -> dict[str
 class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
     """Expose only measurements and one acknowledged absolute-IK action."""
 
-    def __init__(self, env, instruction: str, meta: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        env,
+        instruction: str,
+        meta: dict[str, Any],
+        cameras: tuple[str, ...] = CAMERAS,
+    ) -> None:
         from pxr import UsdGeom
 
         super().__init__()
         self.env = env
+        self.cameras = tuple(cameras)
         self.meta = {
             **meta,
+            "cameras": list(self.cameras),
             "camera_dimensions": {
                 name: {
                     "height": env.scene[name].data.output["rgb"].shape[1],
                     "width": env.scene[name].data.output["rgb"].shape[2],
                 }
-                for name in CAMERAS
+                for name in self.cameras
             },
         }
         self.instruction = instruction
@@ -250,7 +258,7 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
 
     def get_obs(self) -> dict[str, Any]:
         frames = {}
-        for name in CAMERAS:
+        for name in self.cameras:
             data = self.env.scene[name].data
             camera_to_world = np.eye(4)
             if name == "wrist_cam":
@@ -392,7 +400,16 @@ class RoboLabEpisodeRuntime:
         self._scene_failed = False
 
     def open_episode(
-        self, *, task: str, seed: int, max_episode_steps: int, save_dir: Path | None
+        self,
+        *,
+        task: str,
+        seed: int,
+        max_episode_steps: int,
+        save_dir: Path | None,
+        render_width: int = 768,
+        render_height: int = 432,
+        shoulder_camera: str | None = None,
+        randomize_shoulder_camera: bool = False,
     ) -> RoboLabEpisodeEnvFacade:
         """Create a fresh, seeded scene on the worker's main thread."""
         if max_episode_steps <= 0:
@@ -403,6 +420,9 @@ class RoboLabEpisodeRuntime:
             )
         self._release_scene()
 
+        import copy
+        import hashlib
+
         from robolab.constants import set_output_dir
         from robolab.core.environments.config import parse_env_cfg
         from robolab.core.environments.runtime import create_env
@@ -410,6 +430,23 @@ class RoboLabEpisodeRuntime:
         from robolab.registrations.droid.auto_env_registrations_abs_ik import (
             auto_register_droid_abs_ik_envs,
         )
+
+        # Resolve active shoulder camera (default left; optional 50/50 left/right
+        # randomization in Stage 3 with zero extra camera VRAM).
+        env_rand = os.environ.get("RPENT_ROBOLAB_RANDOMIZE_SHOULDER", "").strip().lower()
+        use_rand = bool(randomize_shoulder_camera) or env_rand in {"1", "true", "yes"}
+        if shoulder_camera in {"over_shoulder_left_camera", "over_shoulder_right_camera"}:
+            active_shoulder = shoulder_camera
+        elif shoulder_camera == "random" or use_rand:
+            digest = hashlib.sha256(f"{task}:{seed}".encode()).digest()
+            active_shoulder = (
+                "over_shoulder_right_camera"
+                if (digest[0] & 1)
+                else "over_shoulder_left_camera"
+            )
+        else:
+            active_shoulder = "over_shoulder_left_camera"
+        active_cameras = (active_shoulder, "wrist_cam")
 
         try:
             native_recording = save_dir is not None
@@ -426,7 +463,7 @@ class RoboLabEpisodeRuntime:
                 task, device="cuda:0", seed=seed, num_envs=1, use_fabric=True
             )
             step_dt = float(getattr(cfg.sim, "dt", 0.0)) * int(
-                getattr(cfg, "decimation", 0)
+                getattr(cfg.decimation, "value", getattr(cfg, "decimation", 0))
             )
             if step_dt > 0:
                 cfg.episode_length_s = max(
@@ -435,8 +472,35 @@ class RoboLabEpisodeRuntime:
                 )
             if not native_recording:
                 cfg.recorders = None
-            for name in CAMERAS:
+            # Disable unused 3rd viewport camera to reclaim an entire RTX RenderProduct.
+            if hasattr(cfg.scene, "egocentric_mirrored_camera"):
+                cfg.scene.egocentric_mirrored_camera = None
+            if hasattr(cfg, "observations") and hasattr(cfg.observations, "viewport_cam"):
+                cfg.observations.viewport_cam = None
+
+            if active_shoulder == "over_shoulder_right_camera":
+                from robolab.variations.camera import OverShoulderRightCameraCfg
+
+                cfg.scene.over_shoulder_right_camera = copy.deepcopy(
+                    OverShoulderRightCameraCfg().over_shoulder_right_camera
+                )
+                if hasattr(cfg.scene, "over_shoulder_left_camera"):
+                    cfg.scene.over_shoulder_left_camera = None
+                image_obs = getattr(getattr(cfg, "observations", None), "image_obs", None)
+                if image_obs is not None:
+                    for attr_name in list(vars(image_obs)):
+                        term = getattr(image_obs, attr_name, None)
+                        params = getattr(term, "params", None)
+                        if isinstance(params, dict):
+                            sc = params.get("sensor_cfg")
+                            if getattr(sc, "name", None) == "over_shoulder_left_camera":
+                                sc.name = "over_shoulder_right_camera"
+
+            for name in active_cameras:
                 camera = getattr(cfg.scene, name)
+                if render_width and render_height:
+                    camera.width = int(render_width)
+                    camera.height = int(render_height)
                 camera.data_types = list(
                     dict.fromkeys((*camera.data_types, "distance_to_image_plane"))
                 )
@@ -456,6 +520,7 @@ class RoboLabEpisodeRuntime:
                     "device_id": self.device,
                     "num_envs": 1,
                 },
+                cameras=active_cameras,
             )
         except BaseException:
             self._scene_failed = True

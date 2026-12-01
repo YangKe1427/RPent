@@ -249,6 +249,7 @@ class RoboDojoAgentEnv:
         *,
         expected_step: int | None = None,
         capture: bool = False,
+        render: bool = True,
     ) -> dict[str, Any]:
         """Execute one waypoint while retaining every unspecified target."""
         try:
@@ -265,18 +266,100 @@ class RoboDojoAgentEnv:
             return self._action_receipt(self._rejected(str(exc), capture=capture))
         info = self._receipt(int(self.env.take_action_cnt[0]))
         if info["terminated"] or info["truncated"]:
-            return self._action_receipt(self._stopped_step(info, capture=capture))
+            return self._action_receipt(
+                self._stopped_step(info, capture=capture, render=render)
+            )
         action = self.get_motion_state()["targets"]
         if arm_qpos is not None:
             action[f"{arm}_arm_joint_state"] = arm_qpos
         if gripper is not None:
             action[f"{arm}_ee_joint_state"] = [gripper]
+        if not render:
+            return self._action_receipt(
+                self.step_native(
+                    action, expected_step=expected_step, capture=capture, render=False
+                )
+            )
         return self._action_receipt(
             self.step_native(action, expected_step=expected_step, capture=capture)
         )
 
+    def step_joint_trajectory(
+        self,
+        arm: str,
+        updates: list[dict[str, Any]],
+        *,
+        expected_step: int | None = None,
+        render: bool = False,
+    ) -> dict[str, Any]:
+        """Execute a sequence of joint/gripper waypoints in one RPC call.
+
+        Skips intermediate RGB-D camera rendering when ``render=False``,
+        eliminating per-waypoint observation serialization overhead during
+        planned trajectories and settling hold steps.
+        """
+        before = int(self.env.take_action_cnt[0])
+        if expected_step is not None and (
+            type(expected_step) is not int or expected_step != before
+        ):
+            return self._action_receipt(
+                self._rejected(
+                    "native action counter differs from expected_step",
+                    capture=False,
+                    render=render,
+                )
+            )
+        try:
+            robot = _motion_robot(self.env, arm)
+            validated: list[tuple[list[float] | None, float | None]] = []
+            for item in updates:
+                arm_qpos = item.get("arm_qpos")
+                gripper = item.get("gripper")
+                if arm_qpos is None and gripper is None:
+                    raise ValueError("set arm_qpos and/or gripper")
+                q = _arm_target(self.env, robot, arm_qpos) if arm_qpos is not None else None
+                g = _gripper_value(gripper) if gripper is not None else None
+                validated.append((q, g))
+        except (ValueError, TypeError) as exc:
+            if expected_step is None:
+                raise
+            return self._action_receipt(
+                self._rejected(str(exc), capture=False, render=render)
+            )
+
+        info = self._receipt(before)
+        if not validated or info["terminated"] or info["truncated"]:
+            return self._action_receipt(
+                self._stopped_step(info, capture=False, render=render)
+            )
+
+        action = self.get_motion_state()["targets"]
+        sub_env = self._sub_env(0)
+        for q, g in validated:
+            cur_step = int(self.env.take_action_cnt[0])
+            if cur_step >= int(self.env.step_lim) or bool(self.env.end_flag[0]):
+                break
+            if q is not None:
+                action[f"{arm}_arm_joint_state"] = q
+            if g is not None:
+                action[f"{arm}_ee_joint_state"] = [g]
+            flat_action = _policy_action(action)
+            action_type = _infer_action_type(flat_action)
+            sub_env.apply_action(flat_action, action_type, eval_fair=self.eval_fair)
+            if self.meta.get("episode_protocol") and self.is_success():
+                break
+
+        obs = self._observation() if render else None
+        final_info = self._receipt(before)
+        return self._action_receipt((obs, 0.0, final_info["terminated"], final_info))
+
     def step_native(
-        self, flat_action, *, expected_step: int | None = None, capture: bool = False
+        self,
+        flat_action,
+        *,
+        expected_step: int | None = None,
+        capture: bool = False,
+        render: bool = True,
     ):
         """Apply one native action, returning observation and authoritative counts.
 
@@ -289,13 +372,15 @@ class RoboDojoAgentEnv:
         except (ValueError, TypeError, KeyError) as exc:
             if expected_step is None:
                 raise
-            return self._rejected(str(exc), capture=capture)
+            return self._rejected(str(exc), capture=capture, render=render)
         before = int(self.env.take_action_cnt[0])
         if expected_step is not None and (
             type(expected_step) is not int or expected_step != before
         ):
             return self._rejected(
-                "native action counter differs from expected_step", capture=capture
+                "native action counter differs from expected_step",
+                capture=capture,
+                render=render,
             )
         info = self._receipt(before)
         if info["terminated"] or info["truncated"]:
@@ -305,7 +390,7 @@ class RoboDojoAgentEnv:
                 and before >= info["status"]["step_limit"]
             ):
                 raise RuntimeError("Episode step budget exhausted")
-            return self._stopped_step(info, capture=capture)
+            return self._stopped_step(info, capture=capture, render=render)
         if capture:
             # Flush the previous camera frame before reading each captured observation.
             self.env.get_obs(env_idx=0)
@@ -316,7 +401,8 @@ class RoboDojoAgentEnv:
         if capture:
             self.env.get_obs(env_idx=0)
         if self.eval_fair:
-            result = self._observation(), 0.0, False, self._receipt(before)
+            obs = self._observation() if (render or capture) else None
+            result = obs, 0.0, False, self._receipt(before)
         else:
             alarms = self.bottle_mon.check(self.env)
             if alarms:
@@ -399,14 +485,15 @@ class RoboDojoAgentEnv:
             **({"rejection": rejection} if rejection else {}),
         }
 
-    def _rejected(self, message, *, capture):
+    def _rejected(self, message, *, capture, render: bool = True):
         before = int(self.env.take_action_cnt[0])
         return self._stopped_step(
-            self._receipt(before, rejection=message), capture=capture
+            self._receipt(before, rejection=message), capture=capture, render=render
         )
 
-    def _stopped_step(self, info, *, capture):
-        result = self._observation(), 0.0, info["terminated"], info
+    def _stopped_step(self, info, *, capture, render: bool = True):
+        obs = self._observation() if (render or capture) else None
+        result = obs, 0.0, info["terminated"], info
         return {"result": result} if capture else result
 
     @staticmethod

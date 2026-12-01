@@ -403,7 +403,9 @@ def _motion_state(env) -> dict:
             previous[arm_key]["position"], len(robot.arm_joint_indices), arm_key
         ).tolist()
         state["targets"][gripper_key] = [
-            _gripper_value(normalized(float(previous[gripper_key]["position"][0])))
+            _gripper_value(
+                float(np.clip(normalized(float(previous[gripper_key]["position"][0])), 0.0, 1.0))
+            )
         ]
     return state
 

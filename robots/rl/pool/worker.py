@@ -227,6 +227,23 @@ class _WorkerSessionHost:
             "sam3_client": self._get_sam3(),
             "max_episode_steps": max_episode_steps,
         }
+        import hashlib
+        import json as _json
+
+        seed_payload = _json.dumps(
+            {
+                "env": self.environment,
+                "task": task.get("task_name", task.get("task")),
+                "suite": task.get("suite"),
+                "layout": task.get("layout"),
+                "seed": task.get("seed", task.get("init_state_id", 0)),
+            },
+            sort_keys=True,
+            default=str,
+        )
+        sim2real_seed = int.from_bytes(
+            hashlib.sha256(seed_payload.encode("utf-8")).digest()[:4], "little"
+        )
         toolkit = RLToolkit(
             runtime_kwargs=runtime_kwargs,
             environment=self.environment,
@@ -236,6 +253,8 @@ class _WorkerSessionHost:
             max_actions_per_call=max_actions,
             reasoning=reasoning,
             include_jaw_mm=include_jaw_mm,
+            sim2real=req.get("sim2real"),
+            sim2real_seed=sim2real_seed,
         )
         self._toolkit = toolkit
         has_gripper = bool(

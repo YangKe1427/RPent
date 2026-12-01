@@ -266,6 +266,7 @@ def build_env_cfg(
     seed: int,
     assets_path: str,
     max_episode_steps: int = 10000,
+    camera_type: str = "Large_D435",
 ) -> Any:
     """Build a single-env RLinf config from packaged RoboTwin resources."""
     native_task_config = OmegaConf.create(load_task_config(task_config))
@@ -278,6 +279,9 @@ def build_env_cfg(
     native_task_config.planner_backend = "curobo"
     native_task_config.eval_video_log = False
     native_task_config.render_freq = 0
+    if camera_type and "camera" in native_task_config and native_task_config.camera is not None:
+        native_task_config.camera.head_camera_type = camera_type
+        native_task_config.camera.wrist_camera_type = camera_type
 
     return OmegaConf.create(
         {

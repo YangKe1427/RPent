@@ -237,9 +237,11 @@ class Scene:
             check_cancelled()
         if self.success or self.env.curr_path_length >= self.max_episode_steps:
             return False
-        _, _, _, _, info = self.env.step(
-            np.r_[np.clip(delta, -1, 1), self.grip_command]
-        )
+        delta_arr = np.asarray(delta, dtype=float)
+        peak = float(np.max(np.abs(delta_arr)))
+        if peak > 1.0:
+            delta_arr = delta_arr / peak
+        _, _, _, _, info = self.env.step(np.r_[delta_arr, self.grip_command])
         self.success |= bool(info["success"])
         return True
 
@@ -301,8 +303,16 @@ class Scene:
             if opening in (0, 1):
                 self.grip_command = 1.0 - 2.0 * opening
             else:
-                self.grip_command = float(-np.clip(diff * 5.0, -1, 1))
-            if abs(diff) <= OPENING_TOLERANCE:
+                self.grip_command = (
+                    0.0
+                    if abs(diff) <= OPENING_TOLERANCE
+                    else float(-np.clip(diff * 5.0, -1, 1))
+                )
+            if abs(diff) <= OPENING_TOLERANCE and (
+                steps == 0 or still >= GRIPPER_SETTLE_STEPS or opening in (0, 1)
+            ):
+                if opening not in (0, 1):
+                    self.grip_command = 0.0
                 break
             if self.success or self.env.curr_path_length >= self.max_episode_steps:
                 reason = "terminated" if self.success else "truncated"
@@ -358,8 +368,9 @@ class Scene:
         transform[:3, :3], transform[:3, 3] = rotation, cam.xpos
         f = SIZE / (2 * np.tan(np.deg2rad(self.model.cam(camera).fovy.item()) / 2))
         c = (SIZE - 1) / 2
+        near = self.model.stat.extent * self.model.vis.map.znear
         far = self.model.stat.extent * self.model.vis.map.zfar
-        depth[depth >= far * (1 - 1e-5)] = np.nan
+        depth[(depth <= near * (1 + 1e-4)) | (depth >= far * (1 - 1e-5))] = np.nan
         return {
             "rgb": np.ascontiguousarray(rgb),
             "depth_m": np.ascontiguousarray(depth),
@@ -403,6 +414,7 @@ class MetaWorldRLPrimitives(RecordedPerception):
     """Position-only Sawyer control in episode coordinates."""
 
     cameras = CAMERAS
+    defer_unrecorded_capture = True
 
     def __init__(self, *, max_episode_steps: int | None = None, **kwargs):
         env = kwargs.get("env")
@@ -449,6 +461,11 @@ class MetaWorldRLPrimitives(RecordedPerception):
             1,
         )
 
+    def model_robot_state(self):
+        state = self.robot_state()
+        state.pop("finger_gap_m", None)
+        return state
+
     def robot_state(self):
         state = self.env.state()
         self._update_state(state)
@@ -479,9 +496,12 @@ class MetaWorldRLPrimitives(RecordedPerception):
             },
         )
 
-    def _action_result(self, state, partial_reason):
+    def _action_result(self, state, partial_reason, *, start_steps: int = 0):
         self._update_state(state)
-        data = {"status": state["status"], "env_steps": self.env_steps}
+        data = {
+            "status": state["status"],
+            "env_steps": max(0, self.env_steps - start_steps),
+        }
         for key in ("position_error_m", "opening_error"):
             if key in state:
                 data[key] = state[key]
@@ -495,14 +515,16 @@ class MetaWorldRLPrimitives(RecordedPerception):
         """Move the finger-pad midpoint to an absolute xyz target."""
         if self.ended:
             return ToolResult(data={"error": "episode_ended"})
+        start_steps = self.env_steps
         state = self.env.move_to(
             self.coordinates.world_position(xyz), self._check_cancelled
         )
-        return self._action_result(state, "max_steps")
+        return self._action_result(state, "max_steps", start_steps=start_steps)
 
     def set_gripper(self, opening: float) -> ToolResult:
         """Servo the gripper to a normalized opening."""
         if self.ended:
             return ToolResult(data={"error": "episode_ended"})
+        start_steps = self.env_steps
         state = self.env.set_gripper(opening, self._check_cancelled)
-        return self._action_result(state, "blocked")
+        return self._action_result(state, "blocked", start_steps=start_steps)

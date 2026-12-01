@@ -237,6 +237,9 @@ class RoboTwinRLPrimitives(RecordedPerception):
 
     cameras = ("head", "left_wrist", "right_wrist")
 
+    def _display_shape(self, native_shape: tuple[int, int]) -> tuple[int, int]:
+        return self._aspect_display_shape(native_shape)
+
     def __init__(
         self,
         *,
@@ -246,6 +249,7 @@ class RoboTwinRLPrimitives(RecordedPerception):
         check_cancelled,
         max_episode_steps: int = 10000,
         record_artifacts: bool = False,
+        annotate_tcp: bool = False,
     ) -> None:
         self._init_perception(
             env=env,
@@ -255,6 +259,7 @@ class RoboTwinRLPrimitives(RecordedPerception):
             max_episode_steps=max_episode_steps,
             record_artifacts=record_artifacts,
         )
+        self._annotate_tcp = bool(annotate_tcp)
         calibration = self._call_calibration()
         self.frame = RobotwinFrame.from_calibration(calibration)
         self.coordinates = self.frame.coordinates
@@ -299,7 +304,7 @@ class RoboTwinRLPrimitives(RecordedPerception):
     def robot_state(self) -> dict[str, Any]:
         native = self.env.last_info["robot_state"]
         raw = self._call_measured_grippers()
-        state: dict[str, Any] = {}
+        state: dict[str, Any] = {"env_steps": self.env_steps}
         jaw_map: dict[str, float] = {}
         for arm, gripper in raw.items():
             state[arm] = {
@@ -321,7 +326,9 @@ class RoboTwinRLPrimitives(RecordedPerception):
         calibration: dict[str, Any],
         state: dict[str, Any] | None = None,
     ) -> np.ndarray:
-        """Project measured TCPs into each view and label LEFT (cyan) / RIGHT (yellow)."""
+        """Optionally project measured TCPs onto RGB views (disabled by default for Sim2Real)."""
+        if not getattr(self, "_annotate_tcp", False):
+            return image
         state = self.robot_state() if state is None else state
         view = Image.fromarray(image).convert("RGB")
         draw = ImageDraw.Draw(view)
@@ -388,6 +395,7 @@ class RoboTwinRLPrimitives(RecordedPerception):
         count = min(len(position), self._max_episode_steps - self.env_steps)
         if self.ended or count <= 0:
             return ToolResult(data={"error": "episode_ended"})
+        before = self.env_steps
         for start in range(0, count, 64):
             self._check_cancelled()
             end = min(start + 64, count)
@@ -396,7 +404,9 @@ class RoboTwinRLPrimitives(RecordedPerception):
             )
             if self.ended:
                 break
-        return ToolResult(data={"status": "reached", "env_steps": self.env_steps})
+        return ToolResult(
+            data={"status": "reached", "env_steps": self.env_steps - before}
+        )
 
     def _pose_errors(self, goals: dict[str, np.ndarray]) -> tuple[dict[str, Any], bool]:
         errors = {}
@@ -441,6 +451,7 @@ class RoboTwinRLPrimitives(RecordedPerception):
         position = np.asarray(plan["position"], dtype=np.float64)
         velocity = np.asarray(plan["velocity"], dtype=np.float64)
         goals = {arm: target}
+        start_steps = self.env_steps
         result = self._execute_arm_path(arm, position, velocity)
         if result.is_error:
             return result
@@ -461,6 +472,7 @@ class RoboTwinRLPrimitives(RecordedPerception):
         result.data.update(
             status="reached" if reached else "partial",
             arm=arm,
+            env_steps=self.env_steps - start_steps,
             position_error_m=round(arm_err["position_error_m"], 4),
             rotation_error_rad=round(arm_err["rotation_error_rad"], 3),
             settling_steps=settling_steps,
@@ -502,14 +514,15 @@ class RoboTwinRLPrimitives(RecordedPerception):
             [initial + (target - initial) * frac for frac in np.linspace(0.1, 1.0, 10)]
         )[:remaining]
         result = self.env.chunk_step(waypoints, action_type="qpos")
-        self.env_steps += int(result[4]["executed_actions"])
+        executed = int(result[4]["executed_actions"])
+        self.env_steps += executed
         measured = self._call_measured_grippers()
         actual_opening = float(measured[arm]["opening"])
         reached = abs(actual_opening - opening) < _OPENING_TOL
         data: dict[str, Any] = {
             "status": "reached" if reached else "partial",
             "arm": arm,
-            "env_steps": self.env_steps,
+            "env_steps": executed,
             "opening_error": round(opening - actual_opening, 3),
         }
         if not reached:

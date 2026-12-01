@@ -1,0 +1,179 @@
+# Example 8x H100 (80GB) 6-Env + 8x SAM3 simulator node template (replicate on 3 env nodes = 24 GPUs).
+# Pairs with the 3-stage 88-GPU RLinf configs:
+#   - Stage 1 (4 single-arm): train_qwen3.8_27b_rpent_async_grpo_stage1_4env_88gpu.yaml
+#   - Stage 2 (6-env):        train_qwen3.8_27b_rpent_async_grpo_stage2_6env_88gpu.yaml
+#   - Stage 3 (Sim2Real):     train_qwen3.8_27b_rpent_async_grpo_stage3_sim2real_88gpu.yaml
+#
+# Per-node capacity (x3 nodes = 24 GPUs, fronted by 6 SimPoolRouters on ports 28561-28567):
+#   Stage 2 default below (per node / x3 cluster total):
+#     - libero    (:28561): 48w / 144w (18g)   [EGL, 512x512]
+#     - robotwin  (:28562): 48w / 144w (18g)   [CUDA/SAPIEN, Large_D435 640x480->512x384]
+#     - robodojo  (:28563): 32w /  96w (12g)   [IsaacSim, 640x480->512x384, batched trajectory]
+#     - robolab   (:28564): 40w / 120w (15g)   [IsaacSim, 2 cams 768x432->640x360, mirrored cam OFF]
+#     - metaworld (:28565): 32w /  96w (12g)   [EGL, 512x512]
+#     - maniskill (:28567): 40w / 120w (15g)   [CUDA/SAPIEN, 512x512, all wristcams ON]
+#     - sam3      (:28520):  8w (1 per GPU)
+#
+# Stage 1 adjustment: disable robotwin & robodojo blocks and raise robolab=48w, maniskill=48w,
+#   libero=64w, metaworld=64w per node (x3 = 144/144/192/192 = 84 inflight groups).
+# Stage 3 adjustment: uncomment RPENT_SIM2REAL_CONFIG: "stage3" in global `env:` below and
+#   RPENT_ROBOLAB_RANDOMIZE_SHOULDER: "1" under `simulators.robolab.env:`.
+
+host: 0.0.0.0
+log_dir: /path/to/rpent_ppo/logs/sim_services_6env
+
+env:
+  LD_LIBRARY_PATH: /usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64
+  PYTHONPATH: /path/to/rpent_ppo/repos/RPent
+  CUDA_DEVICE_ORDER: PCI_BUS_ID
+  OMP_NUM_THREADS: "1"
+  OPENBLAS_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+  HF_HUB_OFFLINE: "1"
+  TRANSFORMERS_OFFLINE: "1"
+  # Uncomment for Stage 3 Sim2Real perturbation suite across all 6 environments:
+  # RPENT_SIM2REAL_CONFIG: "stage3"
+  NO_PROXY: 127.0.0.1,localhost,10.0.0.0/8,172.16.0.0/12
+  no_proxy: 127.0.0.1,localhost,10.0.0.0/8,172.16.0.0/12
+  HTTP_PROXY: ""
+  HTTPS_PROXY: ""
+  ALL_PROXY: ""
+  http_proxy: ""
+  https_proxy: ""
+  all_proxy: ""
+
+sam3:
+  python: /path/to/rpent_ppo/envs/sam3/bin/python
+  checkpoint: /path/to/rpent_ppo/models/sam3/sam3.pt
+  host: 127.0.0.1
+  backend_host: 127.0.0.1
+  gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+  backend_base_port: 28500
+  pool_port: 28520
+  max_pending: 2048
+  timeout_s: 600
+
+simulators:
+  libero:
+    python: /path/to/rpent_ppo/envs/libero/bin/python
+    host: 0.0.0.0
+    port: 28561
+    gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+    workers: 48
+    libero_type: pro
+    sam3_endpoint: http://127.0.0.1:28520
+    sam3_timeout_s: 600
+    max_episodes_per_worker: 30
+    max_concurrent_spawns: 16
+    sleepable: false
+    env:
+      PYTHONPATH: /path/to/rpent_ppo/repos/RPent:/path/to/rpent_ppo/repos/RLinf
+      LIBERO_CONFIG_PATH: /path/to/rpent_ppo/assets/libero-config
+      ROBOT_PLATFORM: LIBERO
+      MUJOCO_GL: egl
+      PYOPENGL_PLATFORM: egl
+
+  robotwin:
+    python: /path/to/rpent_ppo/envs/robotwin/bin/python
+    host: 0.0.0.0
+    port: 28562
+    gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+    workers: 48
+    assets_path: /path/to/rpent_ppo/assets/robotwin
+    sam3_endpoint: http://127.0.0.1:28520
+    sam3_timeout_s: 600
+    max_episodes_per_worker: 30
+    max_concurrent_spawns: 16
+    sleepable: false
+    env:
+      ROBOTWIN_ASSETS_PATH: /path/to/rpent_ppo/assets/robotwin
+      VK_ICD_FILENAMES: /etc/vulkan/icd.d/nvidia_icd.json
+      MUJOCO_GL: egl
+      PYOPENGL_PLATFORM: egl
+
+  robodojo:
+    python: /path/to/rpent_ppo/envs/robodojo/bin/python
+    host: 0.0.0.0
+    port: 28563
+    gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+    workers: 32
+    assets_path: /path/to/rpent_ppo/assets/robodojo
+    sam3_endpoint: http://127.0.0.1:28520
+    sam3_timeout_s: 600
+    max_episodes_per_worker: 30
+    max_concurrent_spawns: 16
+    sleepable: false
+    env:
+      OMNI_KIT_ACCEPT_EULA: Y
+      ACCEPT_EULA: Y
+      PRIVACY_CONSENT: Y
+      ROBODOJO_ASSETS_ROOT: /path/to/rpent_ppo/assets/robodojo
+      VK_ICD_FILENAMES: /etc/vulkan/icd.d/nvidia_icd.json
+      RPENT_ISAAC_KIT_ARGS: >-
+        --/rtx/verifyDriverVersion/enabled=false
+        --/ngx/enabled=false
+        --/rtx/post/aa/op=0
+        --/rtx-transient/dlssg/enabled=false
+        --/app/extensions/registryEnabled=false
+        --/persistent/isaac/asset_root/default=/path/to/rpent_ppo/assets/isaac_nucleus/Assets/Isaac/5.0
+        --/persistent/isaac/asset_root/cloud=/path/to/rpent_ppo/assets/isaac_nucleus/Assets/Isaac/5.0
+        --/persistent/isaac/asset_root/nvidia=/path/to/rpent_ppo/assets/isaac_nucleus/Assets/Isaac/5.0
+
+  robolab:
+    python: /path/to/rpent_ppo/envs/robolab/bin/python
+    host: 0.0.0.0
+    port: 28564
+    gpus: [4, 5, 6, 7, 0, 1, 2, 3]
+    workers: 40
+    sam3_endpoint: http://127.0.0.1:28520
+    sam3_timeout_s: 600
+    max_episodes_per_worker: 30
+    max_concurrent_spawns: 16
+    sleepable: false
+    env:
+      OMNI_KIT_ACCEPT_EULA: Y
+      ACCEPT_EULA: Y
+      PRIVACY_CONSENT: Y
+      # Uncomment for Stage 3 50/50 over_shoulder_left / over_shoulder_right randomization:
+      # RPENT_ROBOLAB_RANDOMIZE_SHOULDER: "1"
+      VK_ICD_FILENAMES: /etc/vulkan/icd.d/nvidia_icd.json
+      RPENT_ISAAC_KIT_ARGS: >-
+        --/rtx/verifyDriverVersion/enabled=false
+        --/ngx/enabled=false
+        --/rtx/post/aa/op=0
+        --/rtx-transient/dlssg/enabled=false
+        --/app/extensions/registryEnabled=false
+        --/persistent/isaac/asset_root/default=/path/to/rpent_ppo/assets/isaac_nucleus/Assets/Isaac/5.0
+        --/persistent/isaac/asset_root/cloud=/path/to/rpent_ppo/assets/isaac_nucleus/Assets/Isaac/5.0
+        --/persistent/isaac/asset_root/nvidia=/path/to/rpent_ppo/assets/isaac_nucleus/Assets/Isaac/5.0
+
+  metaworld:
+    python: /path/to/rpent_ppo/envs/metaworld/bin/python
+    host: 0.0.0.0
+    port: 28565
+    gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+    workers: 32
+    sam3_endpoint: http://127.0.0.1:28520
+    sam3_timeout_s: 600
+    max_episodes_per_worker: 30
+    max_concurrent_spawns: 16
+    sleepable: false
+    env:
+      MUJOCO_GL: egl
+      PYOPENGL_PLATFORM: egl
+
+  maniskill:
+    python: /path/to/rpent_ppo/envs/maniskill/bin/python
+    host: 0.0.0.0
+    port: 28567
+    gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+    workers: 40
+    sam3_endpoint: http://127.0.0.1:28520
+    sam3_timeout_s: 600
+    max_episodes_per_worker: 30
+    max_concurrent_spawns: 16
+    sleepable: false
+    env:
+      VK_ICD_FILENAMES: /etc/vulkan/icd.d/nvidia_icd.json
+      MUJOCO_GL: egl
+      PYOPENGL_PLATFORM: egl

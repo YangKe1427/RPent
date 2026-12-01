@@ -120,6 +120,7 @@ class LiberoRLPrimitives(CartesianServoMixin, RecordedPerception):
     """Servo one LIBERO Franka Panda arm and query recorded RGB-D views."""
 
     cameras = tuple(SIM_CAMERAS)
+    defer_unrecorded_capture = True
 
     def __init__(
         self,
@@ -148,9 +149,7 @@ class LiberoRLPrimitives(CartesianServoMixin, RecordedPerception):
             control["jaw_slide_axes_site"][0], control["wrist_to_site_in_site"]
         )
         self._save_artifact("coordinates.json", self.coordinates.metadata(), None)
-        self._open_gap = self._finger_gap()
-        if self.record_artifacts and "main_images" in env.last_obs:
-            self.frames = [np.asarray(env.last_obs["main_images"])]
+        self._open_gap = max(self._finger_gap(), 1e-6)
 
     @property
     def ended(self) -> bool:
@@ -185,12 +184,13 @@ class LiberoRLPrimitives(CartesianServoMixin, RecordedPerception):
         }
 
     def model_robot_state(self) -> dict[str, Any]:
-        return self.measure().state()
+        return {**self.measure().state(), "env_steps": self.env_steps}
 
     def robot_state(self) -> dict[str, Any]:
         return {
             **self.measure().state(),
             "finger_gap_m": round(self._finger_gap(), 5),
+            "env_steps": self.env_steps,
         }
 
     def capture(self, camera: str) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
@@ -220,8 +220,6 @@ class LiberoRLPrimitives(CartesianServoMixin, RecordedPerception):
         self._check_cancelled()
         self.env.step(action)
         self.env_steps += 1
-        if self.record_artifacts and "main_images" in self.env.last_obs:
-            self.frames.append(np.asarray(self.env.last_obs["main_images"]))
 
     def _pose_action(
         self, current: Measurement, xyz: np.ndarray, rotation: np.ndarray
@@ -269,8 +267,15 @@ class LiberoRLPrimitives(CartesianServoMixin, RecordedPerception):
         """Drive the gripper to a normalized opening while holding the end-effector pose."""
 
         def _apply(
-            action: np.ndarray, _opening: float, error: float, within: bool
+            action: np.ndarray, target_opening: float, error: float, within: bool
         ) -> None:
-            action[6] = 0.0 if within else float(-np.sign(error))
+            # Keep full closing/opening effort at the endpoints (0.0 / 1.0) so thin
+            # objects (< 6.4 mm) are firmly clamped instead of freezing at partial force.
+            if target_opening <= 0.01:
+                action[6] = 1.0
+            elif target_opening >= 0.99:
+                action[6] = -1.0
+            else:
+                action[6] = 0.0 if within else float(-np.sign(error))
 
         return self._run_set_gripper(opening, apply_gripper=_apply)

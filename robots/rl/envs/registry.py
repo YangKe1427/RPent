@@ -336,6 +336,11 @@ class RoboLabBackend(WorkerBackend):
         output_dir: str | None = None,
     ) -> Any:
         assert host._robolab_runtime is not None
+        extra_kwargs: dict[str, Any] = {}
+        if task.get("shoulder_camera") is not None:
+            extra_kwargs["shoulder_camera"] = task["shoulder_camera"]
+        if task.get("randomize_shoulder_camera"):
+            extra_kwargs["randomize_shoulder_camera"] = True
         return host._robolab_runtime.open_episode(
             task=str(task["task_name"]),
             seed=int(task["seed"]),
@@ -343,6 +348,7 @@ class RoboLabBackend(WorkerBackend):
             save_dir=Path(output_dir) / "native"
             if record_artifacts and output_dir
             else None,
+            **extra_kwargs,
         )
 
     def close_episode(self, host: Any) -> None:
@@ -360,6 +366,52 @@ class RoboLabBackend(WorkerBackend):
         if init_state_id is None:
             init_state_id = int(task["seed"])
         return init_state_id
+
+
+class RealFrankaBackend(WorkerBackend):
+    """Hardware backend for single-arm real Franka + Robotiq 2F-85.
+
+    Normally driven directly via ``tools/rl/run_real_franka.py``; when invoked
+    through ``SimPool``, requires ``task["hardware_env"]`` or a hardware config.
+    """
+
+    def open_episode(
+        self,
+        host: Any,
+        task: dict[str, Any],
+        max_episode_steps: int,
+        *,
+        record_artifacts: bool = False,
+        output_dir: str | None = None,
+    ) -> Any:
+        del host, max_episode_steps, record_artifacts, output_dir
+        if "hardware_env" in task:
+            return task["hardware_env"]
+        raise RuntimeError(
+            "real_franka hardware episodes should be launched via "
+            "tools/rl/run_real_franka.py --config <yaml> (single-arm physical driver)."
+        )
+
+
+class RealDualFrankaBackend(WorkerBackend):
+    """Hardware backend for dual-arm real Franka + dual Robotiq 2F-85."""
+
+    def open_episode(
+        self,
+        host: Any,
+        task: dict[str, Any],
+        max_episode_steps: int,
+        *,
+        record_artifacts: bool = False,
+        output_dir: str | None = None,
+    ) -> Any:
+        del host, max_episode_steps, record_artifacts, output_dir
+        if "hardware_env" in task:
+            return task["hardware_env"]
+        raise RuntimeError(
+            "real_dual_franka hardware episodes should be launched via "
+            "tools/rl/run_real_franka.py --config <yaml> (dual-arm physical driver)."
+        )
 
 
 def _check_robolab_eula() -> None:
@@ -445,8 +497,8 @@ for _spec in (
     EnvSpec(
         name="robotwin",
         cameras=("head", "left_wrist", "right_wrist"),
-        default_image_size=None,  # keeps native 320x240
-        resize_policy="never",
+        default_image_size=512,  # Large_D435 640x480 -> 512x384 (192 tok/img)
+        resize_policy="non_native",
         action_kind="dual_arm",
         gpu_mode="cuda",
         default_vram_policy_gb=(5.0, 2.0),
@@ -470,8 +522,8 @@ for _spec in (
     EnvSpec(
         name="robodojo",
         cameras=("cam_head", "cam_left_wrist", "cam_right_wrist"),
-        default_image_size=None,  # keeps native 640x480
-        resize_policy="never",
+        default_image_size=512,  # native 640x480 -> 512x384 (192 tok/img)
+        resize_policy="non_native",
         action_kind="dual_arm",
         gpu_mode="cuda",
         default_vram_policy_gb=(6.0, 3.0),
@@ -494,7 +546,7 @@ for _spec in (
     EnvSpec(
         name="robolab",
         cameras=("over_shoulder_left_camera", "wrist_cam"),
-        default_image_size=768,  # 1280x720 -> 768x432
+        default_image_size=640,  # native 768x432 -> 640x360 (220 tok/img)
         resize_policy="always",
         action_kind="single_arm",
         gpu_mode="cuda",
@@ -515,6 +567,30 @@ for _spec in (
         primitives_module="robots.rl.envs.maniskill",
         primitives_cls_name="ManiSkillRLPrimitives",
         backend_cls=ManiSkillBackend,
+    ),
+    EnvSpec(
+        name="real_franka",
+        cameras=("third_person", "wrist"),
+        default_image_size=512,  # RealSense RGB-D 640x480 -> 512x384 (192 tok/img)
+        resize_policy="non_native",
+        action_kind="single_arm",
+        gpu_mode="cuda",
+        default_vram_policy_gb=(0.0, 0.0),
+        primitives_module="robots.rl.envs.real_franka",
+        primitives_cls_name="RealFrankaRLPrimitives",
+        backend_cls=RealFrankaBackend,
+    ),
+    EnvSpec(
+        name="real_dual_franka",
+        cameras=("overview", "left_wrist", "right_wrist"),
+        default_image_size=512,  # RealSense RGB-D 640x480 -> 512x384 (192 tok/img)
+        resize_policy="non_native",
+        action_kind="dual_arm",
+        gpu_mode="cuda",
+        default_vram_policy_gb=(0.0, 0.0),
+        primitives_module="robots.rl.envs.real_dual_franka",
+        primitives_cls_name="RealDualFrankaRLPrimitives",
+        backend_cls=RealDualFrankaBackend,
     ),
 ):
     register_env(_spec)
