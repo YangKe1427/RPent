@@ -232,7 +232,7 @@ class ActionBatch:
                     perturber is not None
                     and perturber.config.enabled
                     and name == "set_gripper"
-                    and native_dict.get("status") == "ok"
+                    and native_dict.get("status") in {"ok", "reached"}
                     and float(command.get("opening", 1.0)) < 0.5
                     and perturber.should_inject_gripper_delay(action_seq)
                 ):

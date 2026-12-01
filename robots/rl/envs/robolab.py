@@ -32,7 +32,7 @@ from robots.rl.envs.servo import (
 from robots.rl.envs.servo import (
     Measurement as _Measurement,
 )
-from robots.rl.geometry import Coordinates, grasp_axes, world_from_depth
+from robots.rl.geometry import Coordinates, grasp_axes
 from robots.rl.perception import RecordedPerception
 from robots.robolab.access import CAMERAS
 from rpent.tools import ToolResult
@@ -328,9 +328,6 @@ class RoboLabRLPrimitives(CartesianServoMixin, RecordedPerception):
             }
         )
 
-    def _display_shape(self, native_shape: tuple[int, int]) -> tuple[int, int]:
-        return self._aspect_display_shape(native_shape)
-
     def capture(self, camera: str) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
         """Read a named RoboLab camera at the acknowledged native step."""
         if camera not in self.cameras:
@@ -377,5 +374,4 @@ class RoboLabRLPrimitives(CartesianServoMixin, RecordedPerception):
             "raw_point_map_unit": "m",
             "env_steps": self.env_steps,
         }
-        world = world_from_depth(depth, calibration)
-        return np.asarray(frame["color"]).copy(), world, calibration
+        return np.asarray(frame["color"]).copy(), np.asarray(depth, dtype=np.float32), calibration

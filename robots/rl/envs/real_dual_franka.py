@@ -43,7 +43,7 @@ from robots.rl.envs.real_franka_common import (
     wrench_exceeds_limit,
 )
 from robots.rl.envs.servo import _clip_norm
-from robots.rl.geometry import rpy_of, world_from_depth
+from robots.rl.geometry import rpy_of
 from robots.rl.perception import RecordedPerception
 from robots.rl.sim2real import Sim2RealPerturbationConfig
 from rpent.tools import ToolResult
@@ -56,9 +56,6 @@ class RealDualFrankaRLPrimitives(RecordedPerception):
 
     cameras = ("overview", "left_wrist", "right_wrist")
     defer_unrecorded_capture = True
-
-    def _display_shape(self, native_shape: tuple[int, int]) -> tuple[int, int]:
-        return self._aspect_display_shape(native_shape)
 
     def __init__(
         self,
@@ -268,7 +265,7 @@ class RealDualFrankaRLPrimitives(RecordedPerception):
             else Rotation.from_euler("xyz", orientation_rpy).as_matrix()
         )
         disp = float(np.linalg.norm(clipped_xyz - start_xyz))
-        if self.safety.confirm_before_move and self._confirm_move_fn is not None:
+        if self._confirm_move_fn is not None:
             if not self._confirm_move_fn(arm, clipped_xyz, rpy_of(target_rot_gen), disp):
                 return ToolResult(
                     data={
@@ -422,5 +419,4 @@ class RealDualFrankaRLPrimitives(RecordedPerception):
             "raw_point_map_unit": "m",
             "env_steps": self.env_steps,
         }
-        world = world_from_depth(depth_m, calibration).astype(np.float32)
-        return rgb, world, calibration
+        return rgb, np.asarray(depth_m, dtype=np.float32), calibration

@@ -154,6 +154,8 @@ def _build_sim_cmd(
         ("open_vram_wait_timeout_s", "--open-vram-wait-timeout-s"),
         ("open_oom_retries", "--open-oom-retries"),
         ("open_oom_backoff_s", "--open-oom-backoff-s"),
+        ("render_quality", "--render-quality"),
+        ("slots_per_worker", "--slots-per-worker"),
     ):
         if sim_cfg.get(yaml_key) is not None:
             cmd.extend([flag, str(sim_cfg[yaml_key])])
@@ -208,9 +210,11 @@ def main() -> None:
             backend_host = sam3_cfg.get("backend_host", "127.0.0.1")
             sam3_env = {
                 **common_env,
+                "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
                 **{str(k): str(v) for k, v in (sam3_cfg.get("env") or {}).items()},
                 "SAM3_CHECKPOINT_PATH": str(sam3_cfg["checkpoint"]),
             }
+            inst_interactivity = bool(sam3_cfg.get("inst_interactivity", False))
             backend_urls: list[str] = []
             base_port = int(sam3_cfg["backend_base_port"])
             for idx, gpu in enumerate(sam3_cfg["gpus"]):
@@ -218,24 +222,27 @@ def main() -> None:
                 url = f"http://{backend_host}:{port}"
                 backend_urls.append(url)
                 svc_name = f"sam3_{idx}_gpu{gpu}"
+                sam3_cmd = [
+                    sam3_py,
+                    "-m",
+                    "rpent.robots.components.sam3_server",
+                    "--transport",
+                    "http",
+                    "--host",
+                    backend_host,
+                    "--port",
+                    str(port),
+                    "--cuda-device",
+                    str(gpu),
+                ]
+                if not inst_interactivity:
+                    sam3_cmd.append("--no-inst-interactivity")
                 procs.append(
                     (
                         svc_name,
                         _spawn(
                             svc_name,
-                            [
-                                sam3_py,
-                                "-m",
-                                "rpent.robots.components.sam3_server",
-                                "--transport",
-                                "http",
-                                "--host",
-                                backend_host,
-                                "--port",
-                                str(port),
-                                "--cuda-device",
-                                str(gpu),
-                            ],
+                            sam3_cmd,
                             log_dir,
                             sam3_env,
                         ),

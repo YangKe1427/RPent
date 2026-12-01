@@ -299,23 +299,79 @@ class Sim2RealPerturber:
         out[~valid] = np.nan
         return out.astype(np.float32)
 
+    def _perturb_depth(
+        self,
+        camera: str,
+        depth_m: np.ndarray,
+        calibration: dict[str, Any],
+        rng: np.random.Generator,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        cfg = self.config
+        z = np.asarray(depth_m, dtype=np.float32).copy()
+        valid = np.isfinite(z) & (z > 0.0)
+        if not valid.any():
+            return z, calibration
+
+        if is_wrist_camera(camera) and cfg.wrist_min_depth_m > 0:
+            valid &= z >= cfg.wrist_min_depth_m
+
+        if cfg.edge_dropout_prob > 0 and z.ndim == 2:
+            z_safe = np.where(valid, z, np.nan)
+            gy = np.abs(np.diff(z_safe, axis=0, prepend=z_safe[:1, :]))
+            gx = np.abs(np.diff(z_safe, axis=1, prepend=z_safe[:, :1]))
+            edge = (
+                np.isfinite(gy)
+                & np.isfinite(gx)
+                & (np.maximum(gy, gx) >= cfg.edge_grad_thresh_m)
+            )
+            drop_edge = edge & (rng.random(z.shape) < cfg.edge_dropout_prob)
+            valid &= ~drop_edge
+
+        if cfg.specular_hole_ratio > 0 and z.ndim == 2:
+            h, w = z.shape
+            ps = max(2, int(cfg.specular_patch_size))
+            gh, gw = max(1, (h + ps - 1) // ps), max(1, (w + ps - 1) // ps)
+            grid_drop = rng.random((gh, gw)) < cfg.specular_hole_ratio
+            full_drop = np.repeat(np.repeat(grid_drop, ps, axis=0), ps, axis=1)[:h, :w]
+            valid &= ~full_drop
+
+        if cfg.depth_noise_a_m > 0 or cfg.depth_noise_b_m > 0:
+            sigma = cfg.depth_noise_a_m + cfg.depth_noise_b_m * (z**2)
+            dz = rng.normal(0.0, 1.0, size=z.shape).astype(np.float32) * sigma
+            z = np.where(valid & (z > 1e-4), np.maximum(0.05 * z, z + dz), z)
+
+        z[~valid] = np.nan
+        new_cal = dict(calibration)
+        jitter = self._extrinsic_jitter(camera)
+        if "extrinsic_cam2world" in new_cal:
+            c2w = np.asarray(new_cal["extrinsic_cam2world"], dtype=np.float64)
+            new_cal["extrinsic_cam2world"] = (jitter @ c2w).tolist()
+        elif "camera_to_world" in new_cal:
+            c2w = np.asarray(new_cal["camera_to_world"], dtype=np.float64)
+            new_cal["camera_to_world"] = (jitter @ c2w).tolist()
+        return z.astype(np.float32), new_cal
+
     def perturb_capture(
         self,
         camera: str,
         raw_rgb: np.ndarray,
-        world: np.ndarray,
+        world_or_depth: np.ndarray,
         calibration: dict[str, Any],
         *,
         step_idx: int = 0,
     ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
         """Apply deterministic RGB + RGB-D perturbations prior to SAM3 and VLM encoding."""
         if not self.config.enabled:
-            return raw_rgb, world, calibration
+            return raw_rgb, world_or_depth, calibration
         rng = np.random.default_rng(
             _seed_uint32(f"{self._episode_seed}:step{step_idx}:{camera}")
         )
         new_rgb = self._perturb_rgb(raw_rgb, rng)
-        new_world = self._perturb_world(camera, world, calibration, rng)
+        arr = np.asarray(world_or_depth)
+        if arr.ndim == 2:
+            new_depth, new_cal = self._perturb_depth(camera, arr, calibration, rng)
+            return new_rgb, new_depth, new_cal
+        new_world = self._perturb_world(camera, arr, calibration, rng)
         return new_rgb, new_world, calibration
 
     def sample_tcp_residual(self, step_idx: int) -> np.ndarray:

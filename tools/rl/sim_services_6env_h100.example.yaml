@@ -1,23 +1,16 @@
 # Example 8x H100 (80GB) 6-Env + 8x SAM3 simulator node template (replicate on 3 env nodes = 24 GPUs).
-# Pairs with the 3-stage 88-GPU RLinf configs:
-#   - Stage 1 (4 single-arm): train_qwen3.8_27b_rpent_async_grpo_stage1_4env_88gpu.yaml
-#   - Stage 2 (6-env):        train_qwen3.8_27b_rpent_async_grpo_stage2_6env_88gpu.yaml
-#   - Stage 3 (Sim2Real):     train_qwen3.8_27b_rpent_async_grpo_stage3_sim2real_88gpu.yaml
+# Uses Tier 1 + Tier 2 render_quality=fast optimizations + IsaacSim Cohort packing (slots_per_worker=8).
+# Pairs with the 3-stage 88-GPU RLinf configs (Stage 1 / Stage 2 / Stage 3) and 88-GPU 32xTP2 Eval.
 #
 # Per-node capacity (x3 nodes = 24 GPUs, fronted by 6 SimPoolRouters on ports 28561-28567):
-#   Stage 2 default below (per node / x3 cluster total):
-#     - libero    (:28561): 48w / 144w (18g)   [EGL, 512x512]
-#     - robotwin  (:28562): 48w / 144w (18g)   [CUDA/SAPIEN, Large_D435 640x480->512x384]
-#     - robodojo  (:28563): 32w /  96w (12g)   [IsaacSim, 640x480->512x384, batched trajectory]
-#     - robolab   (:28564): 40w / 120w (15g)   [IsaacSim, 2 cams 768x432->640x360, mirrored cam OFF]
-#     - metaworld (:28565): 32w /  96w (12g)   [EGL, 512x512]
-#     - maniskill (:28567): 40w / 120w (15g)   [CUDA/SAPIEN, 512x512, all wristcams ON]
-#     - sam3      (:28520):  8w (1 per GPU)
-#
-# Stage 1 adjustment: disable robotwin & robodojo blocks and raise robolab=48w, maniskill=48w,
-#   libero=64w, metaworld=64w per node (x3 = 144/144/192/192 = 84 inflight groups).
-# Stage 3 adjustment: uncomment RPENT_SIM2REAL_CONFIG: "stage3" in global `env:` below and
-#   RPENT_ROBOLAB_RANDOMIZE_SHOULDER: "1" under `simulators.robolab.env:`.
+#   - libero    (:28561): 48w x 1 =  48 slots/node (144 cluster)  [direct ControlEnv + mujoco.Renderer 512, zero torch]
+#   - robotwin  (:28562): 48w x 1 =  48 slots/node (144 cluster)  [CuRobo single-planner + SAPIEN default + wrist near=0.01]
+#   - robodojo  (:28563):  8w x 8 =  64 slots/node (192 cluster)  [IsaacSim 5.1 Cohort, headless.rendering.kit, 512x384]
+#   - robolab   (:28564):  8w x 8 =  64 slots/node (192 cluster)  [IsaacSim 5.0 Cohort, deferred render, 640x360]
+#   - metaworld (:28565): 48w x 1 =  48 slots/node (144 cluster)  [MuJoCo EGL 512, same-task warm reuse]
+#   - maniskill (:28567): 40w x 1 =  40 slots/node (120 cluster)  [sapien_cpu 512 + default + r8g8b8a8unorm Color]
+#   - sam3      (:28520):  8w (1 per GPU, --no-inst-interactivity + inference_mode)
+#   Total: ~312 concurrent slots/node (~936 cluster total) with ~35-45 GiB VRAM/GPU & <450 GiB RAM/node.
 
 host: 0.0.0.0
 log_dir: /path/to/rpent_ppo/logs/sim_services_6env
@@ -26,6 +19,8 @@ env:
   LD_LIBRARY_PATH: /usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64
   PYTHONPATH: /path/to/rpent_ppo/repos/RPent
   CUDA_DEVICE_ORDER: PCI_BUS_ID
+  MALLOC_ARENA_MAX: "2"
+  RPENT_RENDER_QUALITY: fast
   OMP_NUM_THREADS: "1"
   OPENBLAS_NUM_THREADS: "1"
   MKL_NUM_THREADS: "1"
@@ -52,6 +47,7 @@ sam3:
   pool_port: 28520
   max_pending: 2048
   timeout_s: 600
+  inst_interactivity: false
 
 simulators:
   libero:
@@ -60,14 +56,14 @@ simulators:
     port: 28561
     gpus: [0, 1, 2, 3, 4, 5, 6, 7]
     workers: 48
-    libero_type: pro
+    render_quality: fast
+    libero_type: standard
     sam3_endpoint: http://127.0.0.1:28520
     sam3_timeout_s: 600
-    max_episodes_per_worker: 30
+    max_episodes_per_worker: 50
     max_concurrent_spawns: 16
     sleepable: false
     env:
-      PYTHONPATH: /path/to/rpent_ppo/repos/RPent:/path/to/rpent_ppo/repos/RLinf
       LIBERO_CONFIG_PATH: /path/to/rpent_ppo/assets/libero-config
       ROBOT_PLATFORM: LIBERO
       MUJOCO_GL: egl
@@ -79,10 +75,11 @@ simulators:
     port: 28562
     gpus: [0, 1, 2, 3, 4, 5, 6, 7]
     workers: 48
+    render_quality: fast
     assets_path: /path/to/rpent_ppo/assets/robotwin
     sam3_endpoint: http://127.0.0.1:28520
     sam3_timeout_s: 600
-    max_episodes_per_worker: 30
+    max_episodes_per_worker: 15
     max_concurrent_spawns: 16
     sleepable: false
     env:
@@ -96,12 +93,14 @@ simulators:
     host: 0.0.0.0
     port: 28563
     gpus: [0, 1, 2, 3, 4, 5, 6, 7]
-    workers: 32
+    workers: 8
+    slots_per_worker: 8
+    render_quality: fast
     assets_path: /path/to/rpent_ppo/assets/robodojo
     sam3_endpoint: http://127.0.0.1:28520
     sam3_timeout_s: 600
-    max_episodes_per_worker: 30
-    max_concurrent_spawns: 16
+    max_episodes_per_worker: 120
+    max_concurrent_spawns: 8
     sleepable: false
     env:
       OMNI_KIT_ACCEPT_EULA: Y
@@ -124,11 +123,13 @@ simulators:
     host: 0.0.0.0
     port: 28564
     gpus: [4, 5, 6, 7, 0, 1, 2, 3]
-    workers: 40
+    workers: 8
+    slots_per_worker: 8
+    render_quality: fast
     sam3_endpoint: http://127.0.0.1:28520
     sam3_timeout_s: 600
-    max_episodes_per_worker: 30
-    max_concurrent_spawns: 16
+    max_episodes_per_worker: 120
+    max_concurrent_spawns: 8
     sleepable: false
     env:
       OMNI_KIT_ACCEPT_EULA: Y
@@ -152,10 +153,11 @@ simulators:
     host: 0.0.0.0
     port: 28565
     gpus: [0, 1, 2, 3, 4, 5, 6, 7]
-    workers: 32
+    workers: 48
+    render_quality: fast
     sam3_endpoint: http://127.0.0.1:28520
     sam3_timeout_s: 600
-    max_episodes_per_worker: 30
+    max_episodes_per_worker: 50
     max_concurrent_spawns: 16
     sleepable: false
     env:
@@ -168,6 +170,7 @@ simulators:
     port: 28567
     gpus: [0, 1, 2, 3, 4, 5, 6, 7]
     workers: 40
+    render_quality: fast
     sam3_endpoint: http://127.0.0.1:28520
     sam3_timeout_s: 600
     max_episodes_per_worker: 30

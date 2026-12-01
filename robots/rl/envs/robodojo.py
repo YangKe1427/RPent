@@ -27,7 +27,6 @@ from robots.rl.geometry import Coordinates, pose_matrix, rpy_of
 from robots.rl.perception import RecordedPerception
 from robots.robodojo.access import CAMERAS, public_episode_budget
 from robots.robodojo.primitives import RoboDojoPrimitives as NativePrimitives
-from robots.robodojo.tools import _world_from_depth
 from rpent.tools import ToolResult
 from rpent.tools.toolkit import ToolCancelled
 from rpent.utils.transforms import quaternion_wxyz
@@ -44,9 +43,6 @@ class RoboDojoRLPrimitives(RecordedPerception):
     _SETTLE_CHUNK_STEPS = 5
     _POSITION_TOL_M = 0.005
     _ROTATION_TOL_RAD = 0.05
-
-    def _display_shape(self, native_shape: tuple[int, int]) -> tuple[int, int]:
-        return self._aspect_display_shape(native_shape)
 
     def __init__(
         self,
@@ -222,12 +218,15 @@ class RoboDojoRLPrimitives(RecordedPerception):
         depth = frame.get("distance_to_image_plane")
         if depth is None:
             depth = frame.get("depth")
-        world = _world_from_depth(
-            depth, frame["intrinsic_matrix"], frame["extrinsic_matrix"]
+        depth_arr = np.asarray(depth, dtype=np.float32)
+        if depth_arr.ndim == 3:
+            depth_arr = depth_arr[..., 0]
+        depth_m = np.where(np.isfinite(depth_arr) & (depth_arr > 0), depth_arr, np.nan).astype(
+            np.float32
         )
         return (
             np.asarray(frame["color"]),
-            world,
+            depth_m,
             {
                 "intrinsic_matrix": np.asarray(frame["intrinsic_matrix"]).tolist(),
                 "camera_to_world": np.asarray(frame["extrinsic_matrix"]).tolist(),
@@ -264,6 +263,11 @@ class RoboDojoRLPrimitives(RecordedPerception):
                     "executed_steps": int(receipt.get("executed_actions", 0)),
                     "episode_status": receipt.get("episode_status"),
                     "stop_reason": stop_reason,
+                    **(
+                        {"motion_state": receipt["motion_state"]}
+                        if "motion_state" in receipt
+                        else {}
+                    ),
                     **(
                         {"error": receipt["rejection"]}
                         if receipt.get("rejection")
@@ -359,9 +363,10 @@ class RoboDojoRLPrimitives(RecordedPerception):
 
         result.data.pop("final_eef_xyz", None)
         result.data.pop("final_dist_m", None)
-        measured_xyz, measured_rotation = self._pose(
-            arm, self._native_call(self.env.get_motion_state)
-        )
+        post_motion = result.data.pop("motion_state", None)
+        if post_motion is None:
+            post_motion = self._native_call(self.env.get_motion_state)
+        measured_xyz, measured_rotation = self._pose(arm, post_motion)
         distance = float(np.linalg.norm(measured_xyz - target))
         angle = float(Rotation.from_matrix(rotation @ measured_rotation.T).magnitude())
 
@@ -369,7 +374,7 @@ class RoboDojoRLPrimitives(RecordedPerception):
         settling_steps = 0
         reached = distance <= self._POSITION_TOL_M and angle <= self._ROTATION_TOL_RAD
         if last_qpos is None and not reached and not self.ended:
-            targets = self._native_call(self.env.get_motion_state).get("targets", {})
+            targets = post_motion.get("targets", {})
             held = targets.get(f"{arm}_arm_joint_state")
             if held is not None:
                 last_qpos = list(held)
@@ -395,9 +400,10 @@ class RoboDojoRLPrimitives(RecordedPerception):
                 return settle_res
             delta = max(0, self.env_steps - before_settle)
             settling_steps += delta
-            measured_xyz, measured_rotation = self._pose(
-                arm, self._native_call(self.env.get_motion_state)
-            )
+            settle_motion = settle_res.data.pop("motion_state", None)
+            if settle_motion is None:
+                settle_motion = self._native_call(self.env.get_motion_state)
+            measured_xyz, measured_rotation = self._pose(arm, settle_motion)
             distance = float(np.linalg.norm(measured_xyz - target))
             angle = float(
                 Rotation.from_matrix(rotation @ measured_rotation.T).magnitude()
@@ -447,7 +453,10 @@ class RoboDojoRLPrimitives(RecordedPerception):
         if not self._check_execution(result):
             result.data.setdefault("arm", arm)
             return result
-        measured = float(self._native_call(self.env.get_motion_state)[f"{arm}_gripper"])
+        post_motion = result.data.pop("motion_state", None)
+        if post_motion is None:
+            post_motion = self._native_call(self.env.get_motion_state)
+        measured = float(post_motion[f"{arm}_gripper"])
         result.data.update(
             arm=arm,
             opening=round(measured, 3),

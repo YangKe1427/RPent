@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import gc
+import os
 from typing import Any, Literal
 
 import numpy as np
@@ -32,6 +33,126 @@ from rpent.utils.transforms import quaternion_wxyz
 _POSITION_TOL_M = 0.004
 _ROTATION_TOL_RAD = 0.02
 _OPENING_TOL = 0.08
+_ACTIVE_RENDER_QUALITY: str = "fast"
+
+
+def _resolve_render_quality(render_quality: str | None) -> str:
+    value = (
+        render_quality or os.environ.get("RPENT_RENDER_QUALITY") or "fast"
+    ).strip().lower()
+    if value not in ("high", "fast"):
+        raise ValueError(
+            f"Invalid RoboTwin render_quality={value!r}; expected 'high' or 'fast'"
+        )
+    return value
+
+
+def _install_curobo_single_planner_patch() -> None:
+    """Skip constructing & warming up unused ``CuroboPlanner.motion_gen_batch``.
+
+    Saves ~1.5 GiB peak VRAM and ~15 s startup time per RoboTwin worker while
+    preserving single-arm ``motion_gen`` planning bit-for-bit.
+    """
+    try:
+        import robotwin.envs.robot.planner as planner_mod
+    except Exception:
+        return
+    cls = getattr(planner_mod, "CuroboPlanner", None)
+    if cls is None or getattr(cls.__init__, "_rpent_no_batch", False):
+        return
+
+    def _lean_init(
+        self,
+        robot_origion_pose,
+        active_joints_name,
+        all_joints,
+        robot_config=None,
+    ):
+        super(cls, self).__init__()
+        planner_mod.ta.setup_logging("CRITICAL")
+        planner_mod.logger.setup_logger(level="error", logger_name="'curobo")
+        if robot_config is None:
+            raise ValueError("[Planner.py]: CuroboPlanner robot_config is None!")
+        self.robot_config = robot_config
+        self.robot_origion_pose = robot_origion_pose
+        self.active_joints_name = active_joints_name
+        self.all_joints = all_joints
+        self.frame_bias = self.robot_config["planner"]["frame_bias"]
+        world_config = {
+            "cuboid": {
+                "table": {
+                    "dims": [0.7, 2, 0.04],
+                    "pose": [
+                        self.robot_origion_pose.p[1],
+                        0.0,
+                        0.74 - self.robot_origion_pose.p[2],
+                        1,
+                        0,
+                        0,
+                        0.0,
+                    ],
+                },
+            }
+        }
+        motion_gen_config = planner_mod.MotionGenConfig.load_from_robot_config(
+            self.robot_config,
+            world_config,
+            interpolation_dt=1 / 250,
+            num_trajopt_seeds=1,
+        )
+        self.motion_gen = planner_mod.MotionGen(motion_gen_config)
+        self.motion_gen.warmup()
+        self.motion_gen_batch = None
+
+    _lean_init._rpent_no_batch = True  # type: ignore[attr-defined]
+    cls.__init__ = _lean_init
+
+
+def _install_render_quality_scene_patch() -> None:
+    """Install an idempotent ``Base_Task.setup_scene`` hook honoring ``_ACTIVE_RENDER_QUALITY``.
+
+    In ``fast`` mode:
+      - Caps SAPIEN material/texture pools at 4096 instead of 50000.
+      - Switches camera shader dir from ``"rt"`` (32-SPP + OIDN) to ``"default"``
+        rasterization BEFORE ``load_camera()`` runs.
+      - Deliberately keeps ``Color`` at its default float32 format (never
+        ``r8g8b8a8unorm``) to avoid SAPIEN linear/sRGB mismatch.
+    """
+    try:
+        import sapien
+        from robotwin.envs._base_task import Base_Task
+    except Exception:
+        return
+    if getattr(Base_Task.setup_scene, "_rpent_quality_hook", False):
+        return
+    orig_setup_scene = Base_Task.setup_scene
+
+    def _patched_setup_scene(self, **kwargs):
+        if _ACTIVE_RENDER_QUALITY != "fast":
+            return orig_setup_scene(self, **kwargs)
+        orig_set_global = sapien.render.set_global_config
+
+        def _capped_set_global(*args, **gkwargs):
+            gkwargs["max_num_materials"] = min(
+                int(gkwargs.get("max_num_materials", 4096)), 4096
+            )
+            gkwargs["max_num_textures"] = min(
+                int(gkwargs.get("max_num_textures", 4096)), 4096
+            )
+            return orig_set_global(*args, **gkwargs)
+
+        sapien.render.set_global_config = _capped_set_global
+        try:
+            res = orig_setup_scene(self, **kwargs)
+        finally:
+            sapien.render.set_global_config = orig_set_global
+        # Switch shader BEFORE load_camera() constructs cameras.
+        # Keep default float32 Color format (do NOT force r8g8b8a8unorm).
+        sapien.render.set_camera_shader_dir("default")
+        return res
+
+    _patched_setup_scene._rpent_quality_hook = True  # type: ignore[attr-defined]
+    Base_Task.setup_scene = _patched_setup_scene
 
 
 def planner_command_pose(
@@ -82,8 +203,15 @@ class LocalRoboTwinEnv:
         assets_path: str,
         max_episode_steps: int = 10000,
         record_artifacts: bool = False,
+        render_quality: str | None = None,
     ) -> None:
-        from robots.robotwin.env_server import _evaluation_language, make_env
+        global _ACTIVE_RENDER_QUALITY
+        from robots.robotwin.env_server import make_env
+
+        self._render_quality = _resolve_render_quality(render_quality)
+        _ACTIVE_RENDER_QUALITY = self._render_quality
+        _install_curobo_single_planner_patch()
+        _install_render_quality_scene_patch()
 
         self._env = make_env(
             task_name=task_name,
@@ -92,15 +220,41 @@ class LocalRoboTwinEnv:
             assets_path=assets_path,
             max_episode_steps=max_episode_steps,
         )
+        self._env._render_quality = self._render_quality
         self._task_name = task_name
         self._task_config = task_config
         self._seed = int(seed)
         self._max_episode_steps = int(max_episode_steps)
         self._record_artifacts = bool(record_artifacts)
         release_unused_batch_planners(self._env)
+        self.reset_episode(
+            seed=self._seed,
+            max_episode_steps=self._max_episode_steps,
+            record_artifacts=self._record_artifacts,
+        )
 
+    def reset_episode(
+        self,
+        *,
+        seed: int,
+        max_episode_steps: int = 10000,
+        record_artifacts: bool = False,
+    ) -> None:
+        """Reset this same-task RoboTwin host to ``seed``, reusing its CuRobo planners."""
+        global _ACTIVE_RENDER_QUALITY
+        from robots.robotwin.env_server import _evaluation_language
+
+        _ACTIVE_RENDER_QUALITY = self._render_quality
+        self._seed = int(seed)
+        self._max_episode_steps = int(max_episode_steps)
+        self._record_artifacts = bool(record_artifacts)
+        if hasattr(self._env, "cfg") and self._env.cfg is not None:
+            self._env.cfg.max_episode_steps = self._max_episode_steps
         _, info = self._env.reset(
-            env_idx=[0], env_seeds=[self._seed], render_obs=self._record_artifacts
+            env_idx=[0],
+            env_seeds=[self._seed],
+            render_obs=self._record_artifacts,
+            render_quality=self._render_quality,
         )
         release_unused_batch_planners(self._env)
         actual = info["episode_status"]["actual_seed"]
@@ -108,7 +262,9 @@ class LocalRoboTwinEnv:
             raise RuntimeError(
                 f"RoboTwin exact seed mismatch: requested {self._seed}, got {actual}"
             )
-        published = _evaluation_language(task_config, task_name, self._seed)
+        published = _evaluation_language(
+            self._task_config, self._task_name, self._seed
+        )
         if published is not None:
             self._env.set_task_language(published, env_id=0)
         self.last_info: dict[str, Any] = info
@@ -236,9 +392,7 @@ class RoboTwinRLPrimitives(RecordedPerception):
     """Dual-arm Aloha general-frame control and RGB-D perception."""
 
     cameras = ("head", "left_wrist", "right_wrist")
-
-    def _display_shape(self, native_shape: tuple[int, int]) -> tuple[int, int]:
-        return self._aspect_display_shape(native_shape)
+    defer_unrecorded_capture = True
 
     def __init__(
         self,
@@ -351,7 +505,7 @@ class RoboTwinRLPrimitives(RecordedPerception):
         return np.asarray(view)
 
     @staticmethod
-    def _build_capture(
+    def _format_robotwin_capture(
         rgb: np.ndarray, depth: np.ndarray, meta: dict[str, Any]
     ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
         extrinsic = np.asarray(meta["extrinsic_cv"], dtype=float)
@@ -359,23 +513,25 @@ class RoboTwinRLPrimitives(RecordedPerception):
             extrinsic = np.vstack((extrinsic, [0, 0, 0, 1]))
         elif extrinsic.shape != (4, 4):
             raise ValueError("camera extrinsic must be a 3x4 or 4x4 transform")
+        depth_arr = np.asarray(depth, dtype=np.float32)
+        if depth_arr.ndim == 3:
+            depth_arr = depth_arr[..., 0]
         calibration = {
             "intrinsic_K": np.asarray(meta["intrinsic_K"]).tolist(),
             "extrinsic_cam2world": np.linalg.inv(extrinsic).tolist(),
-            "height": depth.shape[0],
-            "width": depth.shape[1],
+            "height": int(depth_arr.shape[0]),
+            "width": int(depth_arr.shape[1]),
         }
-        depth_arr = np.asarray(depth, dtype=float)
-        world = geometry.world_from_depth(depth_arr, calibration)
-        world[~np.isfinite(depth_arr) | (depth_arr <= 0)] = np.nan
-        return np.asarray(rgb), world, calibration
+        valid = np.isfinite(depth_arr) & (depth_arr > 0)
+        depth_m = np.where(valid, depth_arr, np.nan).astype(np.float32)
+        return np.asarray(rgb), depth_m, calibration
 
     def capture_all(self) -> dict[str, tuple[np.ndarray, np.ndarray, dict[str, Any]]]:
         render_all = getattr(self.env, "render_cameras", None)
         if callable(render_all):
             batch = render_all(self.cameras, depth=True)
             return {
-                camera: self._build_capture(rgb, depth, meta)
+                camera: self._format_robotwin_capture(rgb, depth, meta)
                 for camera, ((rgb, depth), meta) in batch.items()
             }
         return super().capture_all()
@@ -383,7 +539,7 @@ class RoboTwinRLPrimitives(RecordedPerception):
     def capture(self, camera: str) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
         rgb, depth = self.env.render_camera(camera, depth=True)
         meta = self.env.get_camera_meta(camera)
-        return self._build_capture(rgb, depth, meta)
+        return self._format_robotwin_capture(rgb, depth, meta)
 
     @staticmethod
     def _matrix(pose: Any) -> np.ndarray:

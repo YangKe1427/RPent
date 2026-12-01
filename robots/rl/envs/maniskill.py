@@ -16,7 +16,8 @@
 
 from __future__ import annotations
 
-from typing import Annotated
+import os
+from typing import Annotated, Any
 
 import numpy as np
 from pydantic import Field
@@ -27,12 +28,12 @@ from robots.rl.envs.servo import (
     ControlConfig,
     Measurement,
     _clip_norm,
+    _stalled,
 )
 from robots.rl.geometry import (
     Coordinates,
     grasp_axes,
     mounting_calibration,
-    world_from_depth,
 )
 from robots.rl.perception import RecordedPerception
 from robots.rl.toolkit import ActionBatch, DualArmBatch, MoveAction
@@ -171,7 +172,23 @@ def _synthetic_wrist_camera_mount(sub_agent):
     return mount_link, pose
 
 
-def _attach_missing_wrist_cameras(native, size: int = 1024) -> None:
+_DYNAMIC_ASSET_TASKS = frozenset({"PickSingleYCB-v1", "DrawSVG-v1", "DrawTriangle-v1"})
+
+
+def _resolve_render_quality(render_quality: str | None) -> str:
+    value = (
+        render_quality or os.environ.get("RPENT_RENDER_QUALITY") or "fast"
+    ).strip().lower()
+    if value not in ("high", "fast"):
+        raise ValueError(
+            f"Invalid ManiSkill render_quality={value!r}; expected 'high' or 'fast'"
+        )
+    return value
+
+
+def _attach_missing_wrist_cameras(
+    native, size: int = 1024, *, shader_pack: str = "default"
+) -> None:
     """Attach wrist RGB-D cameras for single-arm and dual-arm gripper agents."""
     from mani_skill.sensors.camera import Camera, CameraConfig
 
@@ -201,6 +218,7 @@ def _attach_missing_wrist_cameras(native, size: int = 1024) -> None:
             near=0.01,
             far=100.0,
             mount=mount_link,
+            shader_pack=shader_pack,
         )
         native._sensor_configs[uid] = cfg
         native._agent_sensor_configs[uid] = cfg
@@ -222,8 +240,17 @@ def _unhide_goal_site(native) -> bool:
     return True
 
 
+def _configure_sapien_color_format(render_quality: str) -> None:
+    """Explicitly set SAPIEN Color texture format (8-bit unorm in fast, float32 in high)."""
+    import sapien
+
+    fmt = "r8g8b8a8unorm" if render_quality == "fast" else "r32g32b32a32sfloat"
+    sapien.render.set_picture_format("Color", fmt)
+    sapien.render.set_picture_format("ColorRaw", fmt)
+
+
 class LocalManiSkillEnv:
-    """Own a single seeded native RGB-D episode."""
+    """Own a single seeded native RGB-D episode with Tier 1/2 render optimizations."""
 
     def __init__(
         self,
@@ -231,6 +258,8 @@ class LocalManiSkillEnv:
         seed: int,
         max_episode_steps: int = 10000,
         render_device: int | None = None,
+        *,
+        render_quality: str | None = None,
     ):
         import gymnasium as gym
         import mani_skill.envs  # noqa: F401 - register native tasks
@@ -242,25 +271,45 @@ class LocalManiSkillEnv:
         if max_episode_steps < 1:
             raise ValueError("max_episode_steps must be positive")
         self.max_episode_steps = int(max_episode_steps)
+        self.render_quality = _resolve_render_quality(render_quality)
+        self.image_size = 512 if self.render_quality == "fast" else 1024
+        self._shader_pack = (
+            os.environ.get("RPENT_MANISKILL_SHADER", "default").strip() or "default"
+            if self.render_quality == "fast"
+            else "default"
+        )
+        _configure_sapien_color_format(self.render_quality)
+
         modes = REGISTERED_ENVS[self.env_id].cls.SUPPORTED_OBS_MODES
         obs_mode = (
             "rgbd" if "any_textures" in modes or "rgbd" in modes else "rgb+segmentation"
+        )
+        # Tier 1: sapien_cpu avoids GPU-pipeline interop buffer duplication (~500 MiB saved);
+        # falls back to explicit cuda:<id> only when CUDA_VISIBLE_DEVICES does not pin a GPU.
+        render_backend = (
+            "sapien_cpu"
+            if render_device is None or int(render_device) == 0
+            else f"cuda:{render_device}"
         )
         self.scene = gym.make(
             self.env_id,
             obs_mode=obs_mode,
             sim_backend="physx_cpu",
-            render_backend="gpu" if render_device is None else f"cuda:{render_device}",
+            render_backend=render_backend,
             max_episode_steps=self.max_episode_steps,
+            enable_shadow=(self.render_quality == "high"),
+            human_render_camera_configs={"width": 16, "height": 16},
+            sensor_configs={"shader_pack": self._shader_pack},
         )
         try:
             native = self.scene.unwrapped
             configs = {}
             for name, camera in native._sensor_configs.items():
-                scale = 1024 / max(camera.width, camera.height)
+                scale = self.image_size / max(camera.width, camera.height)
                 configs[name] = {
                     "width": round(camera.width * scale),
                     "height": round(camera.height * scale),
+                    "shader_pack": self._shader_pack,
                 }
                 if camera.intrinsic is not None:
                     configs[name]["intrinsic"] = (
@@ -268,21 +317,67 @@ class LocalManiSkillEnv:
                     )
             native._custom_sensor_configs = configs
             orig_setup_sensors = native._setup_sensors
+            target_size = self.image_size
+            shader_pack = self._shader_pack
 
             def _setup_sensors_with_wrist(options: dict):
                 orig_setup_sensors(options)
-                _attach_missing_wrist_cameras(native, size=1024)
+                _attach_missing_wrist_cameras(
+                    native, size=target_size, shader_pack=shader_pack
+                )
 
             native._setup_sensors = _setup_sensors_with_wrist
-            obs, self.info = self.scene.reset(seed=seed, options={"reconfigure": True})
-            if _unhide_goal_site(native):
-                obs = native.get_obs()
-            self.obs = _unbatch(obs)
-            self.last_info = {"init_state_id": seed}
+            self.reset_episode(
+                seed=int(seed),
+                max_episode_steps=self.max_episode_steps,
+                reconfigure=True,
+            )
             self.task_language = TASK_DESCRIPTIONS[self.env_id]
         except BaseException:
             self.scene.close()
             raise
+
+    @property
+    def is_static_asset_task(self) -> bool:
+        return self.env_id not in _DYNAMIC_ASSET_TASKS
+
+    def reset_episode(
+        self,
+        *,
+        seed: int,
+        max_episode_steps: int | None = None,
+        reconfigure: bool = False,
+    ) -> None:
+        """Reset this scene to ``seed``; skip full SAPIEN reconfigure on static-asset tasks."""
+        if max_episode_steps is not None:
+            limit = int(max_episode_steps)
+            if limit < 1:
+                raise ValueError("max_episode_steps must be positive")
+            self.max_episode_steps = limit
+            if hasattr(self.scene, "_max_episode_steps"):
+                self.scene._max_episode_steps = limit
+        native = self.scene.unwrapped
+        # Defer full camera rendering during reset: unhide goal_site first, then
+        # let ManiSkillRLPrimitives inspect sensor declarations without double rendering.
+        mode = native.obs_mode
+        try:
+            native._obs_mode = "state_dict"
+            options = {"reconfigure": True} if reconfigure else {"reconfigure": False}
+            _obs, self.info = self.scene.reset(seed=int(seed), options=options)
+            _unhide_goal_site(native)
+        finally:
+            native._obs_mode = mode
+        # Populate lightweight sensor metadata without forcing a full multi-camera GPU render.
+        sensors = getattr(native, "_sensors", {}) or {}
+        sensor_names = tuple(sensors.keys())
+        self.obs = {
+            "sensor_data": {name: {"rgb": None} for name in sensor_names},
+            "sensor_param": {
+                name: {"intrinsic_cv": None, "extrinsic_cv": None}
+                for name in sensor_names
+            },
+        }
+        self.last_info = {"init_state_id": int(seed)}
 
     def get_task_language(self) -> str:
         return self.task_language
@@ -786,9 +881,6 @@ class ManiSkillRLPrimitives(RecordedPerception):
 
     defer_unrecorded_capture = True
 
-    def _display_shape(self, native_shape: tuple[int, int]) -> tuple[int, int]:
-        return self._aspect_display_shape(native_shape)
-
     @staticmethod
     def tool_profile(toolkit, perception):
         """Select the shared action batch and cameras supported by this robot."""
@@ -837,6 +929,11 @@ class ManiSkillRLPrimitives(RecordedPerception):
             for name in self.cameras
             if {"intrinsic_cv", "extrinsic_cv"} <= params.get(name, {}).keys()
         )
+        # Drop placeholder or heavy initial RGB-D buffers when not recording artifacts.
+        if not self.record_artifacts or any(
+            data.get("rgb") is None for data in sensors.values()
+        ):
+            self._obs = {}
         self.terminated = self.truncated = False
         native = self.env.scene.unwrapped
         group = getattr(native.agent, "agents_dict", None)
@@ -1021,13 +1118,38 @@ class ManiSkillRLPrimitives(RecordedPerception):
     def terminal_flags(self, state: dict) -> dict[str, bool]:
         return {"terminated": self.terminated, "truncated": self.truncated}
 
+    def _capture_single_sensor(self, camera: str) -> tuple[dict, dict] | None:
+        """Render and read only the requested SAPIEN camera when no cached obs exists."""
+        native = self.env.scene.unwrapped
+        sensors = getattr(native, "_sensors", None)
+        if not isinstance(sensors, dict) or camera not in sensors:
+            return None
+        sensor = sensors[camera]
+        if not (callable(getattr(sensor, "capture", None)) and callable(getattr(sensor, "get_obs", None))):
+            return None
+        native.scene.update_render()
+        sensor.capture()
+        raw = _unbatch(
+            sensor.get_obs(rgb=True, depth=True, position=False, segmentation=False)
+        )
+        params = _unbatch(sensor.get_params())
+        return raw, params
+
     def capture(self, camera: str) -> tuple[np.ndarray, np.ndarray, dict]:
-        if "sensor_data" not in self._obs:
-            scene = self.env.scene
-            self._obs = _unbatch(scene.unwrapped.get_obs())
-        data = self._obs["sensor_data"][camera]
-        rgb = data["rgb"]
-        params = self._obs["sensor_param"][camera]
+        sensor_data = self._obs.get("sensor_data", {})
+        if camera in sensor_data and sensor_data[camera].get("rgb") is not None:
+            data = sensor_data[camera]
+            params = self._obs["sensor_param"][camera]
+        else:
+            single = self._capture_single_sensor(camera)
+            if single is not None:
+                data, params = single
+            else:
+                scene = self.env.scene
+                self._obs = _unbatch(scene.unwrapped.get_obs())
+                data = self._obs["sensor_data"][camera]
+                params = self._obs["sensor_param"][camera]
+        rgb = np.asarray(data["rgb"])
         extrinsic = np.asarray(params["extrinsic_cv"], dtype=float)
         if extrinsic.shape == (3, 4):
             extrinsic = np.vstack((extrinsic, [0, 0, 0, 1]))
@@ -1045,9 +1167,8 @@ class ManiSkillRLPrimitives(RecordedPerception):
             depth = _unbatch(
                 sensor.get_obs(rgb=False, position=False, segmentation=False)["depth"]
             )
-        depth = np.asarray(depth, dtype=np.float32) / 1000
-        if depth.ndim == 3:
-            depth = depth.squeeze(axis=-1)
-        depth[depth <= 0] = np.nan
-        points = world_from_depth(depth, calibration).astype(np.float32)
-        return rgb, points, calibration
+        depth_m = np.asarray(depth, dtype=np.float32) / np.float32(1000.0)
+        if depth_m.ndim == 3:
+            depth_m = depth_m.squeeze(axis=-1)
+        depth_m[depth_m <= 0] = np.nan
+        return rgb, depth_m, calibration

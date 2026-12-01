@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from dataclasses import replace
 import json
 import queue
 import sys
@@ -310,6 +311,8 @@ def build_toolkit_from_config(
         if confirm_override is None
         else bool(confirm_override)
     )
+    if confirm != safety_cfg.confirm_before_move:
+        safety_cfg = replace(safety_cfg, confirm_before_move=confirm)
     cameras_cfg = cfg.get("cameras", {})
     raw_keys: dict[str, str] = {}
     calibrations: dict[str, str | np.ndarray] = {}
