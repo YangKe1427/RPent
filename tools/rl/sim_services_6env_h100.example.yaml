@@ -9,8 +9,8 @@
 #   - robolab   (:28564):  8w x 8 =  64 slots/node (192 cluster)  [IsaacSim 5.0 Cohort, deferred render, 640x360]
 #   - metaworld (:28565): 48w x 1 =  48 slots/node (144 cluster)  [MuJoCo EGL 512, same-task warm reuse]
 #   - maniskill (:28567): 40w x 1 =  40 slots/node (120 cluster)  [sapien_cpu 512 + default + r8g8b8a8unorm Color]
-#   - sam3      (:28520):  8w (1 per GPU, --no-inst-interactivity + inference_mode)
-#   Total: ~312 concurrent slots/node (~936 cluster total) with ~35-45 GiB VRAM/GPU & <450 GiB RAM/node.
+#   - sam3      (:28520):  8w (1 per GPU, inst_interactivity=true + inference_mode)
+#   Total: ~312 concurrent slots/node (~936 cluster total) with ~45-56 GiB VRAM/GPU & <450 GiB RAM/node.
 
 host: 0.0.0.0
 log_dir: /path/to/rpent_ppo/logs/sim_services_6env
@@ -47,7 +47,7 @@ sam3:
   pool_port: 28520
   max_pending: 2048
   timeout_s: 600
-  inst_interactivity: false
+  inst_interactivity: true
 
 simulators:
   libero:
@@ -110,9 +110,6 @@ simulators:
       VK_ICD_FILENAMES: /etc/vulkan/icd.d/nvidia_icd.json
       RPENT_ISAAC_KIT_ARGS: >-
         --/rtx/verifyDriverVersion/enabled=false
-        --/ngx/enabled=false
-        --/rtx/post/aa/op=0
-        --/rtx-transient/dlssg/enabled=false
         --/app/extensions/registryEnabled=false
         --/persistent/isaac/asset_root/default=/path/to/rpent_ppo/assets/isaac_nucleus/Assets/Isaac/5.0
         --/persistent/isaac/asset_root/cloud=/path/to/rpent_ppo/assets/isaac_nucleus/Assets/Isaac/5.0
@@ -140,9 +137,6 @@ simulators:
       VK_ICD_FILENAMES: /etc/vulkan/icd.d/nvidia_icd.json
       RPENT_ISAAC_KIT_ARGS: >-
         --/rtx/verifyDriverVersion/enabled=false
-        --/ngx/enabled=false
-        --/rtx/post/aa/op=0
-        --/rtx-transient/dlssg/enabled=false
         --/app/extensions/registryEnabled=false
         --/persistent/isaac/asset_root/default=/path/to/rpent_ppo/assets/isaac_nucleus/Assets/Isaac/5.0
         --/persistent/isaac/asset_root/cloud=/path/to/rpent_ppo/assets/isaac_nucleus/Assets/Isaac/5.0

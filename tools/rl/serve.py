@@ -241,7 +241,7 @@ def main() -> None:
                 **{str(k): str(v) for k, v in (sam3_cfg.get("env") or {}).items()},
                 "SAM3_CHECKPOINT_PATH": str(sam3_cfg["checkpoint"]),
             }
-            inst_interactivity = bool(sam3_cfg.get("inst_interactivity", False))
+            inst_interactivity = bool(sam3_cfg.get("inst_interactivity", True))
             backend_urls: list[str] = []
             base_port = int(sam3_cfg["backend_base_port"])
             for idx, gpu in enumerate(sam3_cfg["gpus"]):
