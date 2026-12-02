@@ -132,6 +132,11 @@ def _execution_should_stop(status: dict[str, Any]) -> bool:
 class RoboTwinAgentEnv(RoboTwinEnv):
     """RPent/agent runtime extension; preserves training RoboTwinEnv unchanged."""
 
+    @property
+    def device(self) -> torch.device:
+        """Keep tiny wrapper bookkeeping tensors on CPU so workers never init a PyTorch CUDA context."""
+        return torch.device("cpu")
+
     def _init_reset_state_ids(self) -> None:
         """Use requested seeds for the native vector env's language prewalk.
 

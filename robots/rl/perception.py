@@ -270,6 +270,10 @@ class RecordedPerception:
     def native_success(self) -> bool:
         raise NotImplementedError
 
+    def progress(self) -> float | None:
+        """Optional normalized process progress score in ``[0, 1]`` (None if binary-only)."""
+        return None
+
     def _ended_reason(self) -> str:
         return "terminated" if self.native_success() else "truncated"
 

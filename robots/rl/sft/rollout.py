@@ -114,9 +114,9 @@ async def run_episode(
     model_name: str,
     sim_url: str,
     task: dict[str, Any],
-    max_turns: int = 50,
+    max_turns: int | None = None,
     recover_incomplete_decisions: bool = False,
-    max_tokens: int = 16384,
+    max_tokens: int = 8192,
     context_window: int = 65536,
     max_episode_steps: int = 10000,
     temperature: float = 1.0,
@@ -127,7 +127,7 @@ async def run_episode(
     compaction: CompactionConfig | None = None,
     token_counter: CompactionTokenCounter | None = None,
     image_size: int | None = None,
-    max_actions_per_call: int = 3,
+    max_actions_per_call: int = 4,
     include_jaw_mm: bool = True,
     record_artifacts: bool = False,
     output_dir: Path | None = None,
@@ -213,6 +213,11 @@ async def run_episode(
         done = bool(opened["done"])
         success = bool(opened["success"])
         truncated = bool(opened["truncated"])
+        progress_score = opened.get("progress_score")
+        if max_turns is None:
+            from robots.rl.envs.registry import default_max_turns
+
+            max_turns = default_max_turns(conv.environment)
         if success:
             reason = "success"
         elif truncated:
@@ -441,6 +446,8 @@ async def run_episode(
                 success = bool(executed["success"])
                 truncated = bool(executed["truncated"])
                 done = bool(executed["done"])
+                if "progress_score" in executed:
+                    progress_score = executed.get("progress_score")
             else:
                 if not done and turns >= max_turns:
                     reason = "request_limit"
@@ -475,6 +482,7 @@ async def run_episode(
         "init_state_id": opened.get("init_state_id"),
         "success": success,
         "truncated": truncated,
+        "progress_score": progress_score,
         "turns": turns,
         "num_chains": len(chains),
         "termination_reason": "success" if success else reason,
@@ -608,13 +616,18 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--pass-offset", type=int, default=0)
     parser.add_argument("--concurrency", type=int, default=4)
-    parser.add_argument("--max-turns", type=int, default=50)
+    parser.add_argument(
+        "--max-turns",
+        type=int,
+        default=None,
+        help="Override per-environment turn budget (default: 60 for robodojo, 40 for others)",
+    )
     parser.add_argument(
         "--recover-incomplete-decisions",
         action="store_true",
         help="Retry one truncated reply and one premature final reply within the turn budget.",
     )
-    parser.add_argument("--max-tokens", type=int, default=16384)
+    parser.add_argument("--max-tokens", type=int, default=8192)
     parser.add_argument(
         "--context-window",
         type=int,
@@ -648,7 +661,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override per-environment default VLM display size (default: env-specific)",
     )
-    parser.add_argument("--max-actions-per-call", type=int, default=3)
+    parser.add_argument("--max-actions-per-call", type=int, default=4)
     parser.add_argument(
         "--include-jaw-mm",
         action=argparse.BooleanOptionalAction,

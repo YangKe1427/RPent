@@ -68,7 +68,7 @@ class SimPoolClient:
         cohort_id: str | None = None,
         max_episode_steps: int = 10000,
         image_size: int | None = None,
-        max_actions_per_call: int = 3,
+        max_actions_per_call: int = 4,
         reasoning: bool = True,
         include_jaw_mm: bool = True,
         record_artifacts: bool = False,

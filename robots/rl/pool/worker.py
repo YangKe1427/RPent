@@ -309,7 +309,7 @@ class _WorkerSessionHost:
 
         task = dict(req["task"])
         max_episode_steps = int(req.get("max_episode_steps", 10000))
-        max_actions = int(req.get("max_actions_per_call", 3))
+        max_actions = int(req.get("max_actions_per_call", 4))
         raw_image_size = req.get("image_size")
         image_size = None if raw_image_size is None else int(raw_image_size)
         reasoning = bool(req.get("reasoning", True))
@@ -377,11 +377,15 @@ class _WorkerSessionHost:
             )
             effective_jaw_mm = include_jaw_mm and has_gripper
             toolkit.include_jaw_mm = effective_jaw_mm
+            include_orientation_cheatsheet = (
+                self._spec.action_kind != "position_only"
+            ) and has_gripper
             sys_prompt, usr_msg = render_prompts(
                 self.environment,
                 reasoning=reasoning,
                 max_actions_per_call=max_actions,
                 include_jaw_mm=effective_jaw_mm,
+                include_orientation_cheatsheet=include_orientation_cheatsheet,
             )
             init_obs = toolkit.initial_observation()
             init_state_id = self._backend.extract_init_state_id(task, env)
@@ -418,6 +422,7 @@ class _WorkerSessionHost:
             "done": toolkit.completion_result() is not None,
             "success": bool(toolkit.solved()),
             "truncated": bool(toolkit.truncated),
+            "progress_score": toolkit.progress(),
         }
 
     def execute(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -438,6 +443,7 @@ class _WorkerSessionHost:
             "done": toolkit.completion_result() is not None,
             "success": bool(toolkit.solved()),
             "truncated": bool(toolkit.truncated),
+            "progress_score": toolkit.progress(),
             "infrastructure_error": toolkit.infrastructure_error,
             "sam3_service_errors": list(toolkit.sam3_service_errors),
         }
@@ -520,6 +526,9 @@ def _run_worker(args: argparse.Namespace) -> None:
     render_quality = getattr(args, "render_quality", None)
     if render_quality:
         os.environ["RPENT_RENDER_QUALITY"] = str(render_quality)
+    curobo_endpoint = getattr(args, "curobo_endpoint", None)
+    if curobo_endpoint:
+        os.environ["RPENT_CUROBO_ENDPOINT"] = str(curobo_endpoint)
     _preload_simulator(args.env, args.assets_path)
     host = _WorkerSessionHost(
         environment=args.env,
@@ -598,6 +607,7 @@ def _build_worker_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gpu", type=int, default=None)
     parser.add_argument("--sam3-endpoint", default=None)
     parser.add_argument("--sam3-timeout-s", type=float, default=120.0)
+    parser.add_argument("--curobo-endpoint", default=None)
     parser.add_argument("--assets-path", default=None)
     parser.add_argument("--libero-type", default=None)
     parser.add_argument(

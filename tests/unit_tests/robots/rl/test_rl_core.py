@@ -1628,17 +1628,25 @@ def test_prompt_optimizations_and_deduplication_across_all_envs():
         sys_prompt, _ = render_prompts(env_name, reasoning=True, include_jaw_mm=True)
         # P0: no stale 500-step hardcoding anywhere
         assert "500 native steps" not in sys_prompt
-        # P0: anti-truncation constraint against lengthy rotation-matrix derivations
-        assert "lengthy manual rotation-matrix derivations" in sys_prompt
+        # P0: anti-truncation constraint against lengthy derivations
+        assert "Keep thinking concise and act-then-observe." in sys_prompt
+        assert (
+            "Never spend long derivations proving exact contact geometry or rotation matrices."
+            in sys_prompt
+        )
         # P1: single-copy compaction & no duplicated Action interface boilerplate
         assert sys_prompt.count("compaction") == 1
         assert "Action interface:" not in sys_prompt
         assert "Perception does not advance physics." in sys_prompt
-        # reasoning=False strips both reasoning guidance sentences cleanly
+        # reasoning=False strips reasoning guidance cleanly
         sys_no_reason, _ = render_prompts(
             env_name, reasoning=False, include_jaw_mm=True
         )
-        assert "lengthy manual rotation-matrix derivations" not in sys_no_reason
+        assert "Keep thinking concise and act-then-observe." not in sys_no_reason
+        assert (
+            "Never spend long derivations proving exact contact geometry or rotation matrices."
+            not in sys_no_reason
+        )
         assert (
             "Call the next tool directly without reasoning or explanatory text."
             in sys_no_reason

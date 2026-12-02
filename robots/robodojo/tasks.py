@@ -83,8 +83,31 @@ def validate_instruction(value: str) -> str:
     return value
 
 
-def resolve_instruction(env, env_idx: int = 0) -> str:
-    """Read environment ``env_idx``'s language from the initialized description manager."""
-    return validate_instruction(
+def resolve_instruction(
+    env, env_idx: int = 0, task_name: str | None = None
+) -> str:
+    """Read environment ``env_idx``'s language and append observable completion criteria."""
+    from robots.robodojo.task_instructions import enrich_robodojo_instruction
+
+    raw = validate_instruction(
         env.obs_manager.desc_manager.get_one_description()[env_idx]
     )
+    resolved_task = task_name
+    if resolved_task is None:
+        cfg = getattr(env, "cfg", None)
+        if isinstance(cfg, dict):
+            resolved_task = cfg.get("task") or cfg.get("task_name")
+        elif cfg is not None:
+            resolved_task = getattr(cfg, "task", None) or getattr(
+                cfg, "task_name", None
+            )
+    if resolved_task is None:
+        cls_name = type(env).__name__
+        if cls_name in (
+            __import__(
+                "robots.robodojo.task_instructions",
+                fromlist=["ROBODOJO_COMPLETION_CRITERIA"],
+            ).ROBODOJO_COMPLETION_CRITERIA
+        ):
+            resolved_task = cls_name
+    return validate_instruction(enrich_robodojo_instruction(raw, resolved_task))

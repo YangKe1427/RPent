@@ -93,6 +93,11 @@ def main() -> None:
     p_serve.add_argument("--sim-python", default=sys.executable)
     p_serve.add_argument("--sam3-endpoint", default=None)
     p_serve.add_argument("--sam3-timeout-s", type=float, default=120.0)
+    p_serve.add_argument(
+        "--curobo-endpoints",
+        default=None,
+        help="Optional RoboTwin shared CuRobo endpoint URL or comma-separated gpu=url map.",
+    )
     p_serve.add_argument("--assets-path", default=None)
     p_serve.add_argument("--libero-type", default=None)
     p_serve.add_argument("--max-episodes-per-worker", type=int, default=30)
@@ -126,6 +131,7 @@ def main() -> None:
     p_worker.add_argument("--gpu", type=int, default=None)
     p_worker.add_argument("--sam3-endpoint", default=None)
     p_worker.add_argument("--sam3-timeout-s", type=float, default=120.0)
+    p_worker.add_argument("--curobo-endpoint", default=None)
     p_worker.add_argument("--assets-path", default=None)
     p_worker.add_argument("--libero-type", default=None)
     p_worker.add_argument(
@@ -169,6 +175,7 @@ def main() -> None:
         sim_python=args.sim_python,
         sam3_endpoint=args.sam3_endpoint,
         sam3_timeout_s=args.sam3_timeout_s,
+        curobo_endpoints=args.curobo_endpoints,
         assets_path=args.assets_path,
         libero_type=args.libero_type,
         max_episodes_per_worker=args.max_episodes_per_worker,

@@ -126,12 +126,16 @@ def _build_sim_cmd(
     *,
     default_host: str,
     sam3_pool_url: str | None,
+    curobo_endpoints: str | None = None,
     log_dir: Path,
 ) -> tuple[list[str], str]:
     sim_host = str(sim_cfg.get("host", default_host))
     port = int(sim_cfg["port"])
     sim_py = str(sim_cfg.get("python", sys.executable))
     endpoint = sim_cfg.get("sam3_endpoint", sam3_pool_url)
+    curobo_ep = sim_cfg.get(
+        "curobo_endpoints", curobo_endpoints if sim_name == "robotwin" else None
+    )
     cmd = [
         sim_py,
         "-m",
@@ -158,6 +162,8 @@ def _build_sim_cmd(
     ]
     if endpoint:
         cmd.extend(["--sam3-endpoint", str(endpoint)])
+    if curobo_ep:
+        cmd.extend(["--curobo-endpoints", str(curobo_ep)])
     if sim_cfg.get("sleepable"):
         cmd.append("--sleepable")
     if sim_cfg.get("gpus"):
@@ -321,6 +327,63 @@ def main() -> None:
                 sam3_cfg.get("max_pending", 256),
             )
 
+        # 1b. Start per-GPU shared CuRobo motion planning servers for RoboTwin (optional)
+        curobo_endpoints_spec: str | None = cfg.get("curobo_endpoints")
+        want_robotwin = (
+            "robotwin" in (cfg.get("simulators") or {})
+            and (only_sims is None or "robotwin" in only_sims)
+        )
+        if cfg.get("curobo") and want_robotwin:
+            curobo_cfg = cfg["curobo"]
+            curobo_py = str(curobo_cfg.get("python", sys.executable))
+            curobo_host = str(curobo_cfg.get("host", "127.0.0.1"))
+            curobo_base_port = int(curobo_cfg.get("backend_base_port", 28530))
+            curobo_env = {
+                **common_env,
+                "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+                **{str(k): str(v) for k, v in (curobo_cfg.get("env") or {}).items()},
+            }
+            if curobo_cfg.get("timeout_s") is not None:
+                curobo_env.setdefault(
+                    "RPENT_CUROBO_TIMEOUT_S", str(float(curobo_cfg["timeout_s"]))
+                )
+            curobo_urls: list[str] = []
+            curobo_pairs: list[str] = []
+            for idx, gpu in enumerate(curobo_cfg["gpus"]):
+                port = curobo_base_port + idx
+                health_host = "127.0.0.1" if curobo_host == "0.0.0.0" else curobo_host
+                url = f"http://{health_host}:{port}"
+                curobo_urls.append(url)
+                curobo_pairs.append(f"{int(gpu)}={url}")
+                svc_name = f"curobo_{idx}_gpu{gpu}"
+                curobo_cmd = [
+                    curobo_py,
+                    "-m",
+                    "robots.robotwin.curobo_server",
+                    "--transport",
+                    "http",
+                    "--host",
+                    curobo_host,
+                    "--port",
+                    str(port),
+                    "--cuda-device",
+                    str(gpu),
+                ]
+                if curobo_cfg.get("assets_path"):
+                    curobo_cmd.extend(["--assets-path", str(curobo_cfg["assets_path"])])
+                procs.append((svc_name, _spawn(svc_name, curobo_cmd, log_dir, curobo_env)))
+                restartable_specs[svc_name] = (curobo_cmd, curobo_env, url, "rpc")
+            for url in curobo_urls:
+                client = make_rpc_client(url)
+                wait_for_ready(client, timeout_s=180.0)
+                client.close()
+            curobo_endpoints_spec = ",".join(curobo_pairs)
+            logger.info(
+                "All %d per-GPU CuRobo servers ready (%s)",
+                len(curobo_urls),
+                curobo_endpoints_spec,
+            )
+
         # 2. Start warm simulator pools (optional on router-only nodes)
         sim_procs: list[tuple[str, str, subprocess.Popen]] = []
         for sim_name, sim_cfg in (cfg.get("simulators") or {}).items():
@@ -335,6 +398,7 @@ def main() -> None:
                 sim_cfg,
                 default_host=host,
                 sam3_pool_url=sam3_pool_url,
+                curobo_endpoints=curobo_endpoints_spec,
                 log_dir=log_dir,
             )
             svc_name = f"pool_{sim_name}"

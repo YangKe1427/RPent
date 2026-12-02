@@ -383,21 +383,33 @@ class MobileBatch(ActionBatch):
         return self._execute_actions(actions, observe=observe)
 
 
+_REASONING_GUIDANCE = (
+    "Keep thinking concise and act-then-observe. "
+    "Never spend long derivations proving exact contact geometry or rotation matrices. "
+    "Reason briefly about the next decision using observations, not hypothetical completed actions, "
+    "and refine from measured feedback."
+)
+
+
 def system_prompt(variables: Mapping[str, object] | None = None) -> str:
     """Render the SFT robot system prompt in centimetres."""
     variables = variables or {}
     environment = str(variables.get("environment", "libero"))
     prompts = Path(__file__).parent / "prompts"
-    names = ("general.md", f"{environment}_general.md", "episode.md")
+    include_cheatsheet = variables.get("include_orientation_cheatsheet")
+    if include_cheatsheet is None:
+        include_cheatsheet = get_env_spec(environment).action_kind != "position_only"
+    names: list[str] = ["general.md"]
+    if include_cheatsheet:
+        names.append("orientation_cheatsheet.md")
+    names.extend([f"{environment}_general.md", "episode.md"])
     sections = [(prompts / name).read_text().strip() for name in names]
     if not variables.get("reasoning", True):
         sections[-1] = sections[-1].replace(
-            "Reason briefly about the next decision using observations, not hypothetical completed actions. "
-            "Do not write out lengthy manual rotation-matrix derivations or repeated geometric algebra in a single turn; "
-            "instead issue a safe, small corrective action and refine from the measured observation.",
+            _REASONING_GUIDANCE,
             "Call the next tool directly without reasoning or explanatory text.",
         )
-    limit = variables.get("max_actions_per_call", 3)
+    limit = variables.get("max_actions_per_call", 4)
     action_lines = [
         f"Batch limit: execute_actions accepts 1 to {limit} ordered physical items per call. "
         "The coordinates block is provided at episode start and whenever frame_version changes.",
@@ -420,15 +432,17 @@ def render_prompts(
     environment: str,
     *,
     reasoning: bool = True,
-    max_actions_per_call: int = 3,
+    max_actions_per_call: int = 4,
     include_jaw_mm: bool = False,
+    include_orientation_cheatsheet: bool | None = None,
 ) -> tuple[str, str]:
     """Return ``(system_prompt, user_message)`` for an RL episode."""
-    variables = {
+    variables: dict[str, object] = {
         "environment": environment,
         "reasoning": reasoning,
         "max_actions_per_call": max_actions_per_call,
         "include_jaw_mm": include_jaw_mm,
+        "include_orientation_cheatsheet": include_orientation_cheatsheet,
     }
     return system_prompt(variables), user_prompt(variables)
 
@@ -445,7 +459,7 @@ _ACTION_BATCH_BY_KIND: dict[str, type[ActionBatch]] = {
 def episode_tools(
     toolkit: RLToolkit | None,
     environment: str,
-    max_actions: int = 3,
+    max_actions: int = 4,
     perception: RecordedPerception | None = None,
 ) -> list[Tool]:
     """Build the centimetre-normalized tool declarations for ``environment``."""
@@ -506,7 +520,7 @@ class RLToolkit(Toolkit):
         dashboard_events: DashboardEventSink | None = None,
         memory: MemoryManager | None = None,
         image_size: int | None = None,
-        max_actions_per_call: int = 3,
+        max_actions_per_call: int = 4,
         reasoning: bool = True,
         include_jaw_mm: bool = False,
         sim2real: Any = None,
@@ -754,6 +768,13 @@ class RLToolkit(Toolkit):
 
     def solved(self) -> bool:
         return self._primitives.native_success()
+
+    def progress(self) -> float | None:
+        progress_fn = getattr(self._primitives, "progress", None)
+        if not callable(progress_fn):
+            return None
+        val = progress_fn()
+        return None if val is None else float(val)
 
     @property
     def truncated(self) -> bool:

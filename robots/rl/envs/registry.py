@@ -316,13 +316,17 @@ class MetaWorldBackend(WorkerBackend):
 
 class RoboTwinBackend(WorkerBackend):
     def preload(self, assets_path: str | None) -> None:
-        import torch
+        if not os.environ.get("RPENT_CUROBO_ENDPOINT", "").strip():
+            import torch
 
-        if torch.cuda.is_available():
-            torch.cuda.set_device(0)
+            if torch.cuda.is_available():
+                torch.cuda.set_device(0)
         if assets_path:
             os.environ["ROBOTWIN_ASSETS_PATH"] = assets_path
             os.environ["ROBOTWIN_ASSETS_ROOT"] = assets_path
+        from robots.rl.envs.robotwin import _install_curobo_single_planner_patch
+
+        _install_curobo_single_planner_patch()
         from robots.robotwin import env_server  # noqa: F401
 
     def open_episode(
@@ -643,6 +647,7 @@ class EnvSpec:
     backend_cls: type[WorkerBackend]
     refresh_coords_before_action: bool = False
     merge_action_result_fields: bool = True
+    default_max_turns: int = 40
     pre_serve_check: Callable[[], None] | None = None
 
     def load_primitives_cls(self) -> type[Any]:
@@ -653,6 +658,7 @@ class EnvSpec:
 ENV_SPECS: dict[str, EnvSpec] = {}
 CAMERAS: dict[str, tuple[str, ...]] = {}
 DEFAULT_IMAGE_SIZE: dict[str, int | None] = {}
+DEFAULT_MAX_TURNS: dict[str, int] = {}
 DEFAULT_VRAM_POLICY_GB: dict[str, tuple[float, float]] = {}
 
 
@@ -660,9 +666,15 @@ def register_env(spec: EnvSpec) -> EnvSpec:
     ENV_SPECS[spec.name] = spec
     CAMERAS[spec.name] = spec.cameras
     DEFAULT_IMAGE_SIZE[spec.name] = spec.default_image_size
+    DEFAULT_MAX_TURNS[spec.name] = spec.default_max_turns
     DEFAULT_VRAM_POLICY_GB[spec.name] = spec.default_vram_policy_gb
     register_env_action_kind(spec.name, spec.action_kind)
     return spec
+
+
+def default_max_turns(environment: str) -> int:
+    """Return the default max turns for ``environment`` (60 for RoboDojo, 40 others)."""
+    return int(DEFAULT_MAX_TURNS.get(environment, 40))
 
 
 def get_env_spec(environment: str) -> EnvSpec:
@@ -732,6 +744,7 @@ for _spec in (
         primitives_module="robots.rl.envs.robodojo",
         primitives_cls_name="RoboDojoRLPrimitives",
         backend_cls=RoboDojoBackend,
+        default_max_turns=60,
     ),
     EnvSpec(
         name="metaworld",

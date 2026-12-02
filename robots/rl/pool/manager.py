@@ -170,6 +170,7 @@ class SimPoolManager:
         sim_python: str,
         sam3_endpoint: str | None,
         sam3_timeout_s: float = 120.0,
+        curobo_endpoints: str | dict[int, str] | None = None,
         assets_path: str | None = None,
         libero_type: str | None = None,
         max_episodes_per_worker: int = 30,
@@ -193,6 +194,23 @@ class SimPoolManager:
         self.sim_python = sim_python
         self.sam3_endpoint = sam3_endpoint
         self.sam3_timeout_s = sam3_timeout_s
+        self.curobo_default_endpoint: str | None = None
+        self.curobo_endpoints_by_gpu: dict[int, str] = {}
+        if isinstance(curobo_endpoints, dict):
+            for k, v in curobo_endpoints.items():
+                if v:
+                    self.curobo_endpoints_by_gpu[int(k)] = str(v).strip()
+        elif isinstance(curobo_endpoints, str) and curobo_endpoints.strip():
+            raw = curobo_endpoints.strip()
+            if "=" in raw:
+                for entry in raw.split(","):
+                    entry = entry.strip()
+                    if not entry:
+                        continue
+                    gk, gv = entry.split("=", 1)
+                    self.curobo_endpoints_by_gpu[int(gk.strip())] = gv.strip()
+            else:
+                self.curobo_default_endpoint = raw
         self.assets_path = assets_path
         self.libero_type = libero_type
         self.max_episodes_per_worker = max_episodes_per_worker
@@ -357,6 +375,13 @@ class SimPoolManager:
             cmd.extend(["--gpu", str(gpu)])
         if self.sam3_endpoint:
             cmd.extend(["--sam3-endpoint", self.sam3_endpoint])
+        curobo_url = (
+            self.curobo_endpoints_by_gpu.get(gpu)
+            if gpu is not None
+            else None
+        ) or self.curobo_default_endpoint
+        if curobo_url:
+            cmd.extend(["--curobo-endpoint", curobo_url])
         if self.assets_path:
             cmd.extend(["--assets-path", self.assets_path])
         if self.libero_type:
@@ -368,6 +393,8 @@ class SimPoolManager:
         env.setdefault("MKL_NUM_THREADS", "1")
         env.setdefault("OPENBLAS_NUM_THREADS", "1")
         env["RPENT_RENDER_QUALITY"] = self.render_quality
+        if curobo_url:
+            env["RPENT_CUROBO_ENDPOINT"] = curobo_url
 
         log_fh = subprocess.DEVNULL
         if self.log_dir is not None:

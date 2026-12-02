@@ -148,6 +148,121 @@ def _release_batch_planners(env: Any) -> None:
         torch_mod.cuda.empty_cache()
 
 
+def _safe_copy_keep_callable(obj: Any) -> Any:
+    """Deep-copy nested containers/arrays while preserving callables (matches RoboDojo)."""
+    if callable(obj):
+        return obj
+    if isinstance(obj, np.ndarray):
+        return obj.copy()
+    if isinstance(obj, dict):
+        return {k: _safe_copy_keep_callable(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_safe_copy_keep_callable(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_safe_copy_keep_callable(v) for v in obj)
+    try:
+        return deepcopy(obj)
+    except Exception:
+        return obj
+
+
+_REWARD_MANAGER_PER_SLOT_ATTRS = (
+    "check_list",
+    "final_check_list",
+    "query_list",
+    "trigger_check_list",
+    "trigger_query_list",
+    "score_list",
+    "score_achieved",
+    "score_completed_count",
+    "score_meta",
+    "score_trigger_meta",
+    "final_score_list",
+    "final_score_achieved",
+    "final_score_completed_count",
+    "final_score_meta",
+)
+_FUNC_PARSER_PER_SLOT_ATTRS = (
+    "pre_state",
+    "robot_origin_endpose",
+    "joint_ratio_transition_state",
+)
+
+
+def _snapshot_reward_manager_slots(
+    env: Any, slot_ids: list[int]
+) -> dict[int, dict[str, Any]]:
+    """Snapshot per-slot mutable state of RoboDojo's ``RewardManager`` & ``Func_Parser``."""
+    rm = getattr(env, "reward_manager", None)
+    if rm is None:
+        return {}
+    fp = getattr(rm, "func_parser", None)
+    gated = getattr(rm, "_gated_score_lst", None)
+    snaps: dict[int, dict[str, Any]] = {}
+    for sid in slot_ids:
+        rm_state: dict[str, Any] = {}
+        for attr in _REWARD_MANAGER_PER_SLOT_ATTRS:
+            seq = getattr(rm, attr, None)
+            if isinstance(seq, list) and sid < len(seq):
+                rm_state[attr] = _safe_copy_keep_callable(seq[sid])
+        if isinstance(gated, list) and sid < len(gated):
+            rm_state["_gated_score_lst"] = _safe_copy_keep_callable(gated[sid])
+        fp_state: dict[str, Any] = {}
+        if fp is not None:
+            for attr in _FUNC_PARSER_PER_SLOT_ATTRS:
+                seq = getattr(fp, attr, None)
+                if isinstance(seq, list) and sid < len(seq):
+                    fp_state[attr] = _safe_copy_keep_callable(seq[sid])
+        snaps[sid] = {"rm": rm_state, "fp": fp_state}
+    return snaps
+
+
+def _restore_reward_manager_slots(
+    env: Any, snaps: dict[int, dict[str, Any]]
+) -> None:
+    """Restore per-slot mutable state of RoboDojo's ``RewardManager`` & ``Func_Parser``."""
+    if not snaps:
+        return
+    rm = getattr(env, "reward_manager", None)
+    if rm is None:
+        return
+    fp = getattr(rm, "func_parser", None)
+    gated = getattr(rm, "_gated_score_lst", None)
+    for sid, state in snaps.items():
+        rm_state = state.get("rm") or {}
+        for attr, val in rm_state.items():
+            if attr == "_gated_score_lst":
+                if isinstance(gated, list) and sid < len(gated):
+                    gated[sid] = _safe_copy_keep_callable(val)
+                continue
+            seq = getattr(rm, attr, None)
+            if isinstance(seq, list) and sid < len(seq):
+                seq[sid] = _safe_copy_keep_callable(val)
+        if fp is not None:
+            fp_state = state.get("fp") or {}
+            for attr, val in fp_state.items():
+                seq = getattr(fp, attr, None)
+                if isinstance(seq, list) and sid < len(seq):
+                    seq[sid] = _safe_copy_keep_callable(val)
+
+
+def _read_robodojo_progress_score(env: Any, slot_id: int) -> float:
+    """Read normalized ``[0.0, 1.0]`` process score for ``slot_id`` (0..100 -> /100)."""
+    if not hasattr(env, "get_score"):
+        return 0.0
+    rm = getattr(env, "reward_manager", None)
+    if rm is None or not hasattr(rm, "get_score"):
+        return 0.0
+    try:
+        scores = rm.get_score()
+        raw = float(scores[slot_id])
+    except Exception:
+        return 0.0
+    if not np.isfinite(raw):
+        return 0.0
+    return float(np.clip(raw / 100.0, 0.0, 1.0))
+
+
 def _slice_scene_state(state: dict[str, Any], env_ids: Any) -> dict[str, Any]:
     """Recursively slice ``InteractiveScene.get_state()`` tensors along dim 0."""
     out: dict[str, Any] = {}
@@ -398,7 +513,7 @@ class RoboDojoAgentEnv:
     def get_task_language(self) -> str:
         from robots.robodojo.tasks import resolve_instruction
 
-        return resolve_instruction(self.env)
+        return resolve_instruction(self.env, task_name=self.meta.get("task"))
 
     def get_camera_meta(
         self,
@@ -642,15 +757,14 @@ class RoboDojoAgentEnv:
 
     def get_status(self) -> dict[str, Any]:
         if self.eval_fair:
-            return {
+            status: dict[str, Any] = {
                 "step": int(self.env.take_action_cnt[0]),
                 "step_limit": int(self.env.step_lim),
-                **(
-                    {"success": self.is_success()}
-                    if self.meta.get("episode_protocol")
-                    else {}
-                ),
             }
+            if self.meta.get("episode_protocol"):
+                status["success"] = self.is_success()
+                status["score"] = _read_robodojo_progress_score(self.env, 0)
+            return status
         return _status(self.env, self.bottle_mon)
 
     def get_reward_details(self) -> dict[str, Any]:
@@ -744,6 +858,7 @@ class RoboDojoSlotEnv:
         self.effective_slots = int(effective_slots)
         self._meta = dict(meta)
         self._episode_ended = False
+        self._cached_instruction: str | None = None
         self.last_info: dict[str, Any] = {
             "init_state_id": meta.get("layout", meta.get("seed", 0)),
             "slot_id": self.slot_id,
@@ -757,9 +872,15 @@ class RoboDojoSlotEnv:
         return dict(self._meta)
 
     def get_task_language(self) -> str:
-        from robots.robodojo.tasks import resolve_instruction
+        if self._cached_instruction is None:
+            from robots.robodojo.tasks import resolve_instruction
 
-        return resolve_instruction(self._runtime.env, env_idx=self.slot_id)
+            self._cached_instruction = resolve_instruction(
+                self._runtime.env,
+                env_idx=self.slot_id,
+                task_name=self._meta.get("task"),
+            )
+        return self._cached_instruction
 
     def coordinate_calibration(self) -> dict[str, Any]:
         from robots.robodojo.coordinates import calibrate
@@ -767,18 +888,14 @@ class RoboDojoSlotEnv:
         return calibrate(self._runtime.env, env_idx=self.slot_id)
 
     def get_status(self) -> dict[str, Any]:
-        env = self._runtime.env
-        idx = self.slot_id
-        step = int(env.take_action_cnt[idx])
-        limit = int(env.step_lim)
-        success = bool(env.is_success(env_idx=idx))
-        if success or step >= limit or bool(env.end_flag[idx]):
+        status = self._runtime.get_slot_status(self.slot_id)
+        if (
+            status["success"]
+            or status["step"] >= status["step_limit"]
+            or bool(self._runtime.env.end_flag[self.slot_id])
+        ):
             self._episode_ended = True
-        return {
-            "step": step,
-            "step_limit": limit,
-            "success": success,
-        }
+        return status
 
     def get_motion_state(self) -> dict[str, Any]:
         return _motion_state(self._runtime.env, env_idx=self.slot_id)
@@ -918,6 +1035,7 @@ class RoboDojoEpisodeRuntime:
         self._cached_init_key: tuple[int, int, bool] | None = None
         self._cached_init_rel_state: dict[str, Any] | None = None
         self._cached_init_prev_ctrl: dict[str, Any] | None = None
+        self._cached_init_reward_state: dict[str, Any] | None = None
 
     @property
     def env(self) -> Any:
@@ -1003,7 +1121,27 @@ class RoboDojoEpisodeRuntime:
         self._cached_init_prev_ctrl = deepcopy(
             env.robot_manager.control_manager.prev_control[0]
         )
+        init_rm_snaps = _snapshot_reward_manager_slots(env, [0])
+        self._cached_init_reward_state = init_rm_snaps.get(0)
         self._render_dirty = True
+
+    def get_slot_status(self, slot_id: int) -> dict[str, Any]:
+        """Evaluate ``slot_id`` success & normalized progress score without mutating idle slots."""
+        env = self.env
+        idle_ids = [i for i in range(self._scene_num_envs) if i != slot_id]
+        saved_rm = _snapshot_reward_manager_slots(env, idle_ids) if idle_ids else {}
+        try:
+            success = bool(env.is_success(env_idx=slot_id))
+            score = _read_robodojo_progress_score(env, slot_id)
+        finally:
+            if saved_rm:
+                _restore_reward_manager_slots(env, saved_rm)
+        return {
+            "step": int(env.take_action_cnt[slot_id]),
+            "step_limit": int(env.step_lim),
+            "success": success,
+            "score": score,
+        }
 
     def _restore_slot_initial(self, slot_id: int) -> None:
         """Restore ``slot_id`` to the cached initial state without touching other slots."""
@@ -1023,6 +1161,10 @@ class RoboDojoEpisodeRuntime:
         if self._cached_init_prev_ctrl is not None:
             env.robot_manager.control_manager.prev_control[slot_id] = deepcopy(
                 self._cached_init_prev_ctrl
+            )
+        if self._cached_init_reward_state is not None:
+            _restore_reward_manager_slots(
+                env, {slot_id: self._cached_init_reward_state}
             )
         env.take_action_cnt[slot_id] = 0
         env.end_flag[slot_id] = False
@@ -1053,11 +1195,7 @@ class RoboDojoEpisodeRuntime:
         before = int(env.take_action_cnt[slot_id])
 
         def _make_status() -> dict[str, Any]:
-            return {
-                "step": int(env.take_action_cnt[slot_id]),
-                "step_limit": int(env.step_lim),
-                "success": bool(env.is_success(env_idx=slot_id)),
-            }
+            return self.get_slot_status(slot_id)
 
         def _make_receipt(rejection: str | None = None) -> dict[str, Any]:
             status = _make_status()
@@ -1137,6 +1275,7 @@ class RoboDojoEpisodeRuntime:
         saved_cnt = None
         saved_end = None
         saved_succ = None
+        saved_rm = None
         if idle_tensor is not None:
             saved_scene = _slice_scene_state(
                 scene.get_state(is_relative=False), idle_tensor
@@ -1151,6 +1290,7 @@ class RoboDojoEpisodeRuntime:
             saved_cnt = {i: env.take_action_cnt[i] for i in idle_ids}
             saved_end = {i: env.end_flag[i] for i in idle_ids}
             saved_succ = {i: env.success[i] for i in idle_ids}
+            saved_rm = _snapshot_reward_manager_slots(env, idle_ids)
 
         self._slot_stepped.add(slot_id)
         try:
@@ -1192,6 +1332,8 @@ class RoboDojoEpisodeRuntime:
                 if saved_succ is not None:
                     for i, succ in saved_succ.items():
                         env.success[i] = succ
+                if saved_rm:
+                    _restore_reward_manager_slots(env, saved_rm)
             self._render_dirty = True
 
         return _make_receipt()
@@ -1368,6 +1510,7 @@ class RoboDojoEpisodeRuntime:
         self._cached_init_key = None
         self._cached_init_rel_state = None
         self._cached_init_prev_ctrl = None
+        self._cached_init_reward_state = None
         self._render_dirty = True
         if env is None:
             return

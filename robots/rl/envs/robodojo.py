@@ -75,6 +75,7 @@ class RoboDojoRLPrimitives(RecordedPerception):
         self._captured: dict[str, Any] | None = None
         self._last_robot_state: dict[str, Any] | None = None
         self._cached_status: dict[str, Any] | None = None
+        self._progress_score: float = 0.0
 
     def _ingest_status(self, status: Mapping[str, Any] | None) -> None:
         if status is None:
@@ -83,6 +84,14 @@ class RoboDojoRLPrimitives(RecordedPerception):
         if "step" in status:
             self.env_steps = int(status["step"])
         self._success |= bool(status.get("success", False))
+        raw_score = status.get("score")
+        if raw_score is not None:
+            try:
+                val = float(raw_score)
+                if np.isfinite(val):
+                    self._progress_score = float(np.clip(val, 0.0, 1.0))
+            except (TypeError, ValueError):
+                pass
 
     def _check_execution(self, result: ToolResult) -> bool:
         status = result.data.get("episode_status")
@@ -132,6 +141,11 @@ class RoboDojoRLPrimitives(RecordedPerception):
             return self._success
         self._get_status(refresh=self._cached_status is None)
         return self._success
+
+    def progress(self) -> float | None:
+        if self.infrastructure_error is None and self._cached_status is None:
+            self._get_status(refresh=True)
+        return 1.0 if self._success else self._progress_score
 
     @property
     def ended(self) -> bool:

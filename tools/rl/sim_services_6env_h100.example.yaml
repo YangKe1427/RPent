@@ -1,16 +1,19 @@
-# Example 8x H100 (80GB) 6-Env + 8x SAM3 simulator node template (replicate on 3 env nodes = 24 GPUs).
-# Uses Tier 1 + Tier 2 render_quality=fast optimizations + IsaacSim Cohort packing (slots_per_worker=8).
-# Pairs with the 3-stage 88-GPU RLinf configs (Stage 1 / Stage 2 / Stage 3) and 88-GPU 32xTP2 Eval.
+# Example 8x H100 (80GB) 6-Env + 8x SAM3 + 8x Shared CuRobo simulator node template
+# (replicate on 3 env nodes = 24 GPUs).
+# Pairs with Stage 2 / Stage 3 88-GPU RLinf configs (160 inflight groups = 1,280 slots).
 #
 # Per-node capacity (x3 nodes = 24 GPUs, fronted by 6 SimPoolRouters on ports 28561-28567):
-#   - libero    (:28561): 48w x 1 =  48 slots/node (144 cluster)  [direct ControlEnv + mujoco.Renderer 512, zero torch]
-#   - robotwin  (:28562): 48w x 1 =  48 slots/node (144 cluster)  [CuRobo single-planner + SAPIEN default + wrist near=0.01]
-#   - robodojo  (:28563):  8w x 8 =  64 slots/node (192 cluster)  [IsaacSim 5.1 Cohort, headless.rendering.kit, 512x384]
-#   - robolab   (:28564):  8w x 8 =  64 slots/node (192 cluster)  [IsaacSim 5.0 Cohort, deferred render, 640x360]
-#   - metaworld (:28565): 48w x 1 =  48 slots/node (144 cluster)  [MuJoCo EGL 512, same-task warm reuse]
-#   - maniskill (:28567): 40w x 1 =  40 slots/node (120 cluster)  [sapien_cpu 512 + default + r8g8b8a8unorm Color]
 #   - sam3      (:28520):  8w (1 per GPU, inst_interactivity=true + inference_mode)
-#   Total: ~312 concurrent slots/node (~936 cluster total) with ~45-56 GiB VRAM/GPU & <450 GiB RAM/node.
+#   - curobo    (:28530-28537): 8w (1 per GPU shared CuRobo RPC service; RoboTwin workers use 0 PyTorch CUDA!)
+#   - libero    (:28561): 80w x 1 =  80 slots/node (240 cluster)  [direct ControlEnv + mujoco.Renderer 512]
+#   - robotwin  (:28562): 88w x 1 =  88 slots/node (264 cluster)  [Shared CuRobo RPC + SAPIEN default + near=0.01]
+#   - robodojo  (:28563):  8w x 8 =  64 slots/node (192 cluster)  [IsaacSim 5.1 Cohort, 512x384, process reward]
+#   - robolab   (:28564):  8w x 8 =  64 slots/node (192 cluster)  [IsaacSim 5.0 Cohort, 640x360, process reward]
+#   - metaworld (:28565): 64w x 1 =  64 slots/node (192 cluster)  [MuJoCo EGL 512, same-task warm reuse]
+#   - maniskill (:28567): 80w x 1 =  80 slots/node (240 cluster)  [sapien_cpu 512 + default + r8g8b8a8unorm]
+#   Total: 440 concurrent slots/node (1,320 cluster total >= 1,280 Stage 2/3 budget).
+#   For Stage 3 Sim2Real (higher RoboLab share), raise robolab workers to 12 (96 slots/node)
+#   and adjust metaworld to 48 / maniskill to 72 / libero to 72 / robotwin to 80 (432 slots/node).
 
 host: 0.0.0.0
 log_dir: /path/to/rpent_ppo/logs/sim_services_6env
@@ -49,13 +52,21 @@ sam3:
   timeout_s: 600
   inst_interactivity: true
 
+curobo:
+  python: /path/to/rpent_ppo/envs/robotwin/bin/python
+  host: 127.0.0.1
+  gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+  backend_base_port: 28530
+  assets_path: /path/to/rpent_ppo/assets/robotwin
+  timeout_s: 120
+
 simulators:
   libero:
     python: /path/to/rpent_ppo/envs/libero/bin/python
     host: 0.0.0.0
     port: 28561
     gpus: [0, 1, 2, 3, 4, 5, 6, 7]
-    workers: 48
+    workers: 80
     render_quality: fast
     libero_type: standard
     sam3_endpoint: http://127.0.0.1:28520
@@ -74,7 +85,7 @@ simulators:
     host: 0.0.0.0
     port: 28562
     gpus: [0, 1, 2, 3, 4, 5, 6, 7]
-    workers: 48
+    workers: 88
     render_quality: fast
     assets_path: /path/to/rpent_ppo/assets/robotwin
     sam3_endpoint: http://127.0.0.1:28520
@@ -147,7 +158,7 @@ simulators:
     host: 0.0.0.0
     port: 28565
     gpus: [0, 1, 2, 3, 4, 5, 6, 7]
-    workers: 48
+    workers: 64
     render_quality: fast
     sam3_endpoint: http://127.0.0.1:28520
     sam3_timeout_s: 600
@@ -163,7 +174,7 @@ simulators:
     host: 0.0.0.0
     port: 28567
     gpus: [0, 1, 2, 3, 4, 5, 6, 7]
-    workers: 40
+    workers: 80
     render_quality: fast
     sam3_endpoint: http://127.0.0.1:28520
     sam3_timeout_s: 600

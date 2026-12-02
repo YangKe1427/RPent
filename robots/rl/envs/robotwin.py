@@ -48,15 +48,56 @@ def _resolve_render_quality(render_quality: str | None) -> str:
 
 
 def _install_curobo_single_planner_patch() -> None:
-    """Skip constructing & warming up unused ``CuroboPlanner.motion_gen_batch``.
+    """Configure RoboTwin's ``CuroboPlanner`` for shared-server or lean single-arm mode.
 
-    Saves ~1.5 GiB peak VRAM and ~15 s startup time per RoboTwin worker while
-    preserving single-arm ``motion_gen`` planning bit-for-bit.
+    - When ``RPENT_CUROBO_ENDPOINT`` is set, replaces ``CuroboPlanner`` with
+      ``RemoteCuroboPlanner`` so workers hold zero CuRobo ``MotionGen`` instances
+      and zero PyTorch CUDA context (bit-identical via per-GPU ``curobo_server``).
+    - Otherwise, skips constructing & warming up unused ``motion_gen_batch`` to
+      save ~1.5 GiB peak VRAM and ~15 s startup time per worker.
     """
+    curobo_endpoint = os.environ.get("RPENT_CUROBO_ENDPOINT", "").strip()
+    if curobo_endpoint:
+        import contextlib
+        import io
+        import sys
+        from robots.robotwin.curobo_client import RemoteCuroboPlanner
+
+        # Upstream robotwin.envs.robot.planner imports curobo at module top-level,
+        # which immediately initializes a ~2.4 GiB PyTorch CUDA context per worker.
+        # Block curobo during planner import so workers remain 100% CUDA-free.
+        block_curobo = "robotwin.envs.robot.planner" not in sys.modules
+        sentinel = object()
+        saved_curobo = sys.modules.get("curobo", sentinel)
+        if block_curobo:
+            sys.modules["curobo"] = None  # type: ignore[assignment]
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                import robotwin.envs.robot.planner as planner_mod
+        except Exception:
+            return
+        finally:
+            if block_curobo:
+                if saved_curobo is sentinel:
+                    sys.modules.pop("curobo", None)
+                else:
+                    sys.modules["curobo"] = saved_curobo  # type: ignore[assignment]
+
+        if getattr(planner_mod, "CuroboPlanner", None) is not RemoteCuroboPlanner:
+            planner_mod.CuroboPlanner = RemoteCuroboPlanner
+        robot_mod = sys.modules.get("robotwin.envs.robot.robot")
+        if (
+            robot_mod is not None
+            and getattr(robot_mod, "CuroboPlanner", None) is not RemoteCuroboPlanner
+        ):
+            robot_mod.CuroboPlanner = RemoteCuroboPlanner
+        return
+
     try:
         import robotwin.envs.robot.planner as planner_mod
     except Exception:
         return
+
     cls = getattr(planner_mod, "CuroboPlanner", None)
     if cls is None or getattr(cls.__init__, "_rpent_no_batch", False):
         return
@@ -106,6 +147,39 @@ def _install_curobo_single_planner_patch() -> None:
 
     _lean_init._rpent_no_batch = True  # type: ignore[attr-defined]
     cls.__init__ = _lean_init
+
+    # Also ensure local CuroboPlanner.plan_path resets ik_solver.solver's MPPI seed
+    # alongside motion_gen.reset(reset_seed=True) so local and shared CuRobo server
+    # are 100% bit-identical and invariant to episode reuse / worker interleaving.
+    orig_plan_path = getattr(cls, "plan_path", None)
+    if orig_plan_path is not None and not getattr(
+        orig_plan_path, "_rpent_det_seed", False
+    ):
+
+        def _det_plan_path(
+            self,
+            curr_joint_pos,
+            target_gripper_pose,
+            constraint_pose=None,
+            arms_tag=None,
+        ):
+            mg = getattr(self, "motion_gen", None)
+            if (
+                mg is not None
+                and hasattr(mg, "ik_solver")
+                and hasattr(mg.ik_solver, "solver")
+            ):
+                mg.ik_solver.solver.reset_seed()
+            return orig_plan_path(
+                self,
+                curr_joint_pos,
+                target_gripper_pose,
+                constraint_pose=constraint_pose,
+                arms_tag=arms_tag,
+            )
+
+        _det_plan_path._rpent_det_seed = True  # type: ignore[attr-defined]
+        cls.plan_path = _det_plan_path
 
 
 def _install_render_quality_scene_patch() -> None:
@@ -173,7 +247,7 @@ def planner_command_pose(
 
 def release_unused_batch_planners(env: Any) -> None:
     """Drop unused batch cuRobo planners to keep GPU memory tight."""
-    import torch
+    import sys
 
     sub_env = env._sub_env(0)
     with sub_env.lock:
@@ -184,8 +258,11 @@ def release_unused_batch_planners(env: Any) -> None:
                 if planner is not None:
                     planner.motion_gen_batch = None
     gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        cuda = getattr(torch_mod, "cuda", None)
+        if cuda is not None and cuda.is_initialized():
+            cuda.empty_cache()
 
 
 class LocalRoboTwinEnv:
@@ -262,11 +339,29 @@ class LocalRoboTwinEnv:
             raise RuntimeError(
                 f"RoboTwin exact seed mismatch: requested {self._seed}, got {actual}"
             )
-        published = _evaluation_language(
-            self._task_config, self._task_name, self._seed
-        )
-        if published is not None:
-            self._env.set_task_language(published, env_id=0)
+        from robots.robotwin.instructions import resolve_robotwin_full_description
+
+        task_info: dict[str, Any] = {}
+        try:
+            sub_env = self._env._sub_env(0)
+            with sub_env.lock:
+                get_info = getattr(sub_env.task, "get_info", None)
+                if callable(get_info):
+                    raw_info = get_info()
+                    if isinstance(raw_info, dict):
+                        task_info = dict(raw_info)
+        except Exception:
+            task_info = {}
+        try:
+            resolved_lang = resolve_robotwin_full_description(
+                self._task_name, task_info=task_info, seed=self._seed
+            )
+        except Exception:
+            resolved_lang = _evaluation_language(
+                self._task_config, self._task_name, self._seed
+            )
+        if resolved_lang:
+            self._env.set_task_language(resolved_lang, env_id=0)
         self.last_info: dict[str, Any] = info
         self.terminated = bool(info["episode_status"]["eval_success"])
         self.truncated = False

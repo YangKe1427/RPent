@@ -220,6 +220,97 @@ def _destroy_scene_cameras(env: Any) -> None:
                 pass
 
 
+def _find_subtask_term(env: Any) -> Any:
+    """Locate ``SubtaskCompletionRecorderTerm`` on ``env.recorder_manager`` if active."""
+    rm = getattr(env, "recorder_manager", None)
+    if rm is None:
+        return None
+    try:
+        from robolab.core.events.subtask_recorder import SubtaskCompletionRecorderTerm
+
+        get_term = getattr(rm, "get_term", None)
+        if callable(get_term):
+            return get_term(SubtaskCompletionRecorderTerm)
+    except Exception:
+        pass
+    terms = getattr(rm, "_terms", None)
+    if isinstance(terms, dict):
+        for term in terms.values():
+            if hasattr(term, "subtask_state_machines"):
+                return term
+    return None
+
+
+def _read_subtask_score(env: Any, slot_id: int) -> float:
+    """Read normalized ``[0.0, 1.0]`` subtask progress for ``slot_id``."""
+    term = _find_subtask_term(env)
+    if term is None:
+        return 0.0
+    sms = getattr(term, "subtask_state_machines", None)
+    if not sms or slot_id >= len(sms):
+        return 0.0
+    try:
+        val = float(sms[slot_id].get_total_score())
+    except Exception:
+        return 0.0
+    if not np.isfinite(val):
+        return 0.0
+    return float(np.clip(val, 0.0, 1.0))
+
+
+def _reset_subtask_tracker(env: Any, env_ids: list[int]) -> None:
+    """Reset per-slot ``SubtaskStateMachine``, ``EventTracker``, and cached error/info buffers."""
+    term = _find_subtask_term(env)
+    if term is None or not env_ids:
+        return
+    try:
+        term.reset(env_ids=env_ids)
+    except Exception:
+        sms = getattr(term, "subtask_state_machines", None) or []
+        for eid in env_ids:
+            if eid < len(sms):
+                sms[eid].reset()
+    sms = getattr(term, "subtask_state_machines", None) or []
+    infos = getattr(term, "infos", None)
+    final_infos = getattr(term, "_final_infos", None)
+    last_err_infos = getattr(term, "_last_error_infos", None)
+    last_err_scores = getattr(term, "_last_error_scores", None)
+    for eid in env_ids:
+        total = len(sms[eid].subtasks) if eid < len(sms) else 0
+        if isinstance(infos, list) and eid < len(infos):
+            infos[eid] = {
+                "status": 0,
+                "completed": 0,
+                "total": total,
+                "info": "",
+                "score": 0.0,
+            }
+        if isinstance(final_infos, list) and eid < len(final_infos):
+            final_infos[eid] = None
+        if isinstance(last_err_infos, list) and eid < len(last_err_infos):
+            last_err_infos[eid] = None
+        if isinstance(last_err_scores, list) and eid < len(last_err_scores):
+            last_err_scores[eid] = 0.0
+
+
+def _resolve_robolab_instruction(instruction: Any, tier: str = "specific") -> str:
+    """Resolve the requested RoboLab instruction tier (default ``specific``)."""
+    from robolab.core.task.instruction import (
+        instruction_text,
+        select_instruction_fields,
+    )
+
+    if isinstance(instruction, str):
+        return instruction_text(instruction)
+    try:
+        selected = select_instruction_fields(instruction, tier)
+        if tier in selected and str(selected[tier]).strip():
+            return str(selected[tier]).strip()
+    except Exception:
+        pass
+    return instruction_text(instruction)
+
+
 def episode_status(step: int, step_limit: int, verdict: bool | None) -> dict[str, Any]:
     """Combine the official frozen-environment result with the RPent step cap."""
     return {
@@ -341,7 +432,11 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
 
     def get_status(self) -> dict[str, Any]:
         verdict = self.env.get_env_results()[self.slot_id]["success"]
-        return episode_status(self.step_count, self.meta["max_episode_steps"], verdict)
+        status = episode_status(
+            self.step_count, self.meta["max_episode_steps"], verdict
+        )
+        status["score"] = _read_subtask_score(self.env, self.slot_id)
+        return status
 
     def get_motion_state(self) -> dict[str, Any]:
         data = self.robot.data
@@ -624,6 +719,7 @@ class RoboLabEpisodeRuntime:
         term_step = getattr(env, "_env_term_step", None)
         if isinstance(term_step, dict):
             term_step.pop(slot_id, None)
+        _reset_subtask_tracker(env, [slot_id])
 
     def _default_hold_action(self, env: Any, slot_id: int) -> np.ndarray:
         """Compute a zero-motion hold action for an idle Cohort slot."""
@@ -680,6 +776,12 @@ class RoboLabEpisodeRuntime:
         saved_ep_len = ep_len[idle_tensor].clone() if ep_len is not None else None
         saved_eval = self._snapshot_eval_state(env, idle_ids)
 
+        # Temporarily mark idle slots as already frozen before env.step() so
+        # EventTracker and SubtaskCompletionRecorderTerm skip idle slots cleanly.
+        frozen = getattr(env, "_frozen_envs", None)
+        if frozen is not None:
+            frozen[idle_tensor] = True
+
         batched = np.stack(
             [
                 action if i == slot_id else self._default_hold_action(env, i)
@@ -688,16 +790,17 @@ class RoboLabEpisodeRuntime:
             axis=0,
         )
         action_tensor = torch.as_tensor(batched, dtype=torch.float32, device=env.device)
-        with _suppress_sim_render(env, enabled=self._defer_render):
-            env.step(action_tensor)
-
-        # Restore idle slots to exact pre-step state (0.00 mm / 0-step drift).
-        env.scene.reset_to(saved_scene, env_ids=idle_tensor, is_relative=False)
-        env.scene.write_data_to_sim()
-        if ep_len is not None and saved_ep_len is not None:
-            ep_len[idle_tensor] = saved_ep_len
-        self._restore_eval_state(env, idle_ids, saved_eval)
-        self._render_dirty = True
+        try:
+            with _suppress_sim_render(env, enabled=self._defer_render):
+                env.step(action_tensor)
+        finally:
+            # Restore idle slots to exact pre-step state (0.00 mm / 0-step drift).
+            env.scene.reset_to(saved_scene, env_ids=idle_tensor, is_relative=False)
+            env.scene.write_data_to_sim()
+            if ep_len is not None and saved_ep_len is not None:
+                ep_len[idle_tensor] = saved_ep_len
+            self._restore_eval_state(env, idle_ids, saved_eval)
+            self._render_dirty = True
 
     def _reset_single_slot(self, slot_id: int, seed: int) -> None:
         """Reset only ``slot_id`` without disturbing any other active Cohort slots."""
@@ -712,6 +815,7 @@ class RoboLabEpisodeRuntime:
             with _suppress_sim_render(env, enabled=self._defer_render):
                 env.reset_eval_state()
                 env.reset(seed=seed)
+            _reset_subtask_tracker(env, list(range(self._scene_num_envs)))
             self._slot_stepped.clear()
             self._slot_last_action.clear()
             self._cached_init_seed = int(seed)
@@ -929,7 +1033,33 @@ class RoboLabEpisodeRuntime:
                     float(max_episode_steps) * step_dt,
                 )
             if not native_recording:
-                cfg.recorders = None
+                if getattr(cfg, "subtasks", None) is not None:
+                    import robolab.constants
+                    from isaaclab.managers import (
+                        DatasetExportMode,
+                        RecorderManagerBaseCfg,
+                    )
+                    from isaaclab.utils import configclass
+                    from robolab.core.events.subtask_recorder import (
+                        SubtaskCompletionRecorderCfg,
+                    )
+
+                    robolab.constants.ENABLE_SUBTASK_PROGRESS_CHECKING = True
+
+                    @configclass
+                    class _InMemorySubtaskRecorderCfg(RecorderManagerBaseCfg):
+                        record_subtask_completion: SubtaskCompletionRecorderCfg = (
+                            SubtaskCompletionRecorderCfg()
+                        )
+                        dataset_export_dir_path: str = str(save_dir)
+                        dataset_filename: str = "subtask_only.hdf5"
+                        dataset_export_mode: DatasetExportMode = (
+                            DatasetExportMode.EXPORT_NONE
+                        )
+
+                    cfg.recorders = _InMemorySubtaskRecorderCfg()
+                else:
+                    cfg.recorders = None
                 if hasattr(cfg, "observations") and hasattr(
                     cfg.observations, "image_obs"
                 ):
@@ -982,13 +1112,16 @@ class RoboLabEpisodeRuntime:
             self._scene_key = scene_key
             self._scene_num_envs = int(num_envs)
             self._active_cameras = active_cameras
-            self._instruction = instruction_text(cfg.instruction)
+            self._instruction = _resolve_robolab_instruction(
+                cfg.instruction, tier="specific"
+            )
             self._defer_render = not native_recording
             self._slot_stepped.clear()
             self._slot_last_action.clear()
 
             env.reset_eval_state()
             env.reset(seed=int(seed))
+            _reset_subtask_tracker(env, list(range(self._scene_num_envs)))
             self._cached_init_seed = int(seed)
             slot0 = torch.tensor([0], dtype=torch.long, device=env.device)
             self._cached_init_rel_state = _slice_scene_state(

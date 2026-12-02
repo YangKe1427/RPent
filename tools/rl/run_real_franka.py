@@ -357,7 +357,7 @@ def build_toolkit_from_config(
         output_dir=output_dir,
         record_artifacts=output_dir is not None,
         image_size=int(inf.get("image_size", 512)),
-        max_actions_per_call=int(inf.get("max_actions_per_call", 3)),
+        max_actions_per_call=int(inf.get("max_actions_per_call", 4)),
         reasoning=True,
         include_jaw_mm=bool(inf.get("include_jaw_mm", True)),
     )

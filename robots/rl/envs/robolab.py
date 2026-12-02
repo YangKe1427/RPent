@@ -91,6 +91,7 @@ class RoboLabRLPrimitives(CartesianServoMixin, RecordedPerception):
             calibration["left_to_right_in_flange"],
             calibration["flange_to_tcp_in_flange"],
         )
+        self._progress_score: float = 0.0
         self._accept_motion(self.env.get_motion_state())
         self._opening_target = float(self._motion["opening"] >= 0.5)
         self._save_artifact("environment.json", metadata, None)
@@ -109,9 +110,20 @@ class RoboLabRLPrimitives(CartesianServoMixin, RecordedPerception):
         self._status = motion["status"]
         self.env_steps = int(self._status["step"])
         self._success |= bool(self._status["success"])
+        raw_score = self._status.get("score")
+        if raw_score is not None:
+            try:
+                val = float(raw_score)
+                if np.isfinite(val):
+                    self._progress_score = float(np.clip(val, 0.0, 1.0))
+            except (TypeError, ValueError):
+                pass
 
     def native_success(self) -> bool:
         return self._success
+
+    def progress(self) -> float | None:
+        return 1.0 if self._success else self._progress_score
 
     @property
     def ended(self) -> bool:
