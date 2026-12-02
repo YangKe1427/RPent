@@ -449,8 +449,15 @@ class _WorkerSessionHost:
         }
 
     def close(self, *, session_id: str | None = None) -> dict[str, Any]:
-        if session_id is not None and session_id in self._sessions:
-            slot = self._sessions.pop(session_id)
+        multi_slot = self.slots_per_worker > 1 and getattr(
+            self._backend, "supports_multi_slot", False
+        )
+        if session_id is not None and (multi_slot or session_id in self._sessions):
+            slot = self._sessions.pop(session_id, None)
+            if slot is None:
+                # Never fall through to whole-worker teardown when closing an
+                # already-cleaned-up or failed-open session_id on a multi-slot cohort.
+                return {"closed": False, "active_slots": len(self._sessions)}
             try:
                 slot.toolkit.close()
             finally:

@@ -1004,3 +1004,57 @@ def test_worker_rpc_cancel_during_lock_wait_preserves_alive(monkeypatch) -> None
         assert worker.alive is False
 
     asyncio.run(_run())
+
+
+def test_worker_close_unknown_session_id_does_not_wipe_sibling_slots() -> None:
+    """Closing a failed-open/unknown session_id on a multi-slot worker must NOT wipe sibling live slots."""
+    from types import SimpleNamespace
+    from robots.rl.pool.worker import _ActiveSlot, _WorkerSessionHost
+
+    closed_sids: list[str] = []
+    closed_toolkits: list[str] = []
+
+    host = object.__new__(_WorkerSessionHost)
+    host.slots_per_worker = 8
+    host._backend = SimpleNamespace(
+        supports_multi_slot=True,
+        close_slot=lambda _h, sid: closed_sids.append(sid),
+        close_episode=lambda _h: closed_sids.append("__WHOLE_WORKER__"),
+    )
+    host._toolkit = None
+    host._env = None
+    host._daemon = None
+    host._daemon_log_path = None
+    host._sessions = {
+        "live-1": _ActiveSlot(
+            session_id="live-1",
+            slot_id=0,
+            env=SimpleNamespace(),
+            toolkit=SimpleNamespace(close=lambda: closed_toolkits.append("live-1")),
+        ),
+        "live-2": _ActiveSlot(
+            session_id="live-2",
+            slot_id=1,
+            env=SimpleNamespace(),
+            toolkit=SimpleNamespace(close=lambda: closed_toolkits.append("live-2")),
+        ),
+    }
+
+    # Closing an unknown/failed-open session_id must be a safe no-op leaving siblings untouched!
+    res = host.close(session_id="failed-open-sid")
+    assert res == {"closed": False, "active_slots": 2}
+    assert set(host._sessions.keys()) == {"live-1", "live-2"}
+    assert closed_sids == []
+    assert closed_toolkits == []
+
+    # Closing a real sibling only closes that one slot.
+    res2 = host.close(session_id="live-1")
+    assert res2 == {"closed": True, "active_slots": 1}
+    assert set(host._sessions.keys()) == {"live-2"}
+    assert closed_sids == ["live-1"]
+    assert closed_toolkits == ["live-1"]
+
+    # Closing with session_id=None still cleanly tears down remaining slots.
+    host.close(session_id=None)
+    assert host._sessions == {}
+    assert closed_sids == ["live-1", "live-2", "__WHOLE_WORKER__"]
