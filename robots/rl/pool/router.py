@@ -438,7 +438,7 @@ class SimPoolRouter:
         self._reserved[backend] = max(0, self._reserved[backend] - 1)
         try:
             resp = await self._client.post(
-                f"{backend}/sessions/{session_id}/close", json={}, timeout=60.0
+                f"{backend}/sessions/{session_id}/close", json={}, timeout=120.0
             )
         except httpx.TransportError as exc:
             logger.warning(
@@ -465,7 +465,7 @@ class SimPoolRouter:
 
         async def _close(url: str) -> dict[str, Any]:
             resp = await self._client.post(
-                f"{url}/cohorts/{cohort_id}/close", json={}, timeout=60.0
+                f"{url}/cohorts/{cohort_id}/close", json={}, timeout=120.0
             )
             resp.raise_for_status()
             return resp.json()

@@ -55,7 +55,7 @@ class SimPoolClient:
         self,
         http_client: httpx.AsyncClient,
         *,
-        close_timeout_s: float = 30.0,
+        close_timeout_s: float = 120.0,
     ) -> None:
         self._client = http_client
         self._close_timeout_s = close_timeout_s

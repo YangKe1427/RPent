@@ -821,3 +821,186 @@ def test_sim_pool_router_cohort_busy_cross_host_probe_and_affinity() -> None:
             await router.shutdown()
 
     asyncio.run(_run())
+
+
+def test_multi_slot_close_queues_bg_and_never_kills_on_lock_timeout() -> None:
+    """Early-finishing multi-slot episode returns 200 immediately and never kills peers on lock wait."""
+    import inspect
+    import time
+    from types import SimpleNamespace
+    from robots.rl.pool.manager import SimPoolManager, _WorkerHandle
+    from robots.rl.protocol.sim_client import SimPoolClient
+
+    assert inspect.signature(SimPoolClient.__init__).parameters["close_timeout_s"].default >= 120.0
+
+    async def _run() -> None:
+        mgr = SimPoolManager(
+            environment="robolab",
+            gpus=[0],
+            num_workers=1,
+            sim_python="python",
+            sam3_endpoint=None,
+            slots_per_worker=8,
+            multi_slot_close_timeout_s=0.08,
+        )
+        assert mgr.multi_slot_close_timeout_s == pytest.approx(0.08)
+
+        proc = SimpleNamespace(poll=lambda: None, pid=12345, kill=lambda: None, wait=lambda timeout=5: 0)
+        writer = SimpleNamespace(close=lambda: None)
+        worker = _WorkerHandle(
+            worker_id=0,
+            gpu=0,
+            proc=proc,
+            reader=None,  # type: ignore[arg-type]
+            writer=writer,  # type: ignore[arg-type]
+            slots_capacity=8,
+            active_sessions={"s1", "s2"},
+            active_task_key="robolab:t0:",
+        )
+        mgr._workers.add(worker)
+        mgr._cohort_workers.add(worker)
+        mgr._sessions["s1"] = worker
+        mgr._sessions["s2"] = worker
+
+        replaced: list[int] = []
+        close_ops: list[dict] = []
+
+        async def _fake_replace(handle):
+            replaced.append(handle.worker_id)
+
+        async def _fake_rpc(payload):
+            async with worker.lock:
+                close_ops.append(payload)
+                return {"closed": True}
+
+        mgr._replace_worker = _fake_replace  # type: ignore[method-assign]
+        worker.rpc = _fake_rpc  # type: ignore[method-assign]
+
+        try:
+            # Hold worker.lock longer than multi_slot_close_timeout_s (0.08s) to simulate 7 busy slots.
+            async with worker.lock:
+                t0 = time.monotonic()
+                res = await mgr.close_session("s1")
+                elapsed = time.monotonic() - t0
+                assert res == {"closed": True, "recycled": False, "queued": True}
+                assert elapsed < 0.05
+                assert "s1" not in mgr._sessions
+                assert "s2" in mgr._sessions
+                assert worker.pending_closes == 1
+                assert worker.busy_slots == 2  # s2 active + s1 pending close
+                # Wait past the 0.08s background timeout while lock is still held.
+                await asyncio.sleep(0.15)
+                assert worker.alive is True
+                assert replaced == []
+            # Wait for background task cleanup to settle.
+            await asyncio.sleep(0.02)
+            assert worker.alive is True
+            assert replaced == []
+            assert worker.pending_closes == 0
+            assert worker.busy_slots == 1  # only s2 remains
+
+            # Now close s2 with lock free: close RPC executes and drains worker back to _idle.
+            res2 = await mgr.close_session("s2")
+            assert res2["queued"] is True
+            await asyncio.sleep(0.05)
+            assert any(op == {"op": "close", "session_id": "s2"} for op in close_ops)
+            assert worker.busy_slots == 0
+            assert mgr._idle.qsize() == 1
+            assert replaced == []
+        finally:
+            await mgr.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_multi_slot_close_replaces_only_on_real_disconnect_or_exit() -> None:
+    """Multi-slot background close replaces the worker when the process actually exits or disconnects."""
+    from types import SimpleNamespace
+    from robots.rl.pool.manager import SimPoolManager, _WorkerHandle
+
+    async def _run() -> None:
+        mgr = SimPoolManager(
+            environment="robolab",
+            gpus=[0],
+            num_workers=1,
+            sim_python="python",
+            sam3_endpoint=None,
+            slots_per_worker=8,
+            multi_slot_close_timeout_s=5.0,
+        )
+        proc = SimpleNamespace(poll=lambda: None, pid=12346, kill=lambda: None, wait=lambda timeout=5: 0)
+        writer = SimpleNamespace(close=lambda: None)
+        worker = _WorkerHandle(
+            worker_id=7,
+            gpu=0,
+            proc=proc,
+            reader=None,  # type: ignore[arg-type]
+            writer=writer,  # type: ignore[arg-type]
+            slots_capacity=8,
+            active_sessions={"s1", "s2"},
+        )
+        mgr._workers.add(worker)
+        mgr._cohort_workers.add(worker)
+        mgr._sessions["s1"] = worker
+        mgr._sessions["s2"] = worker
+
+        replaced: list[int] = []
+
+        async def _fake_replace(handle):
+            handle.replaced = True
+            replaced.append(handle.worker_id)
+
+        async def _broken_rpc(_payload):
+            worker.alive = False
+            raise ConnectionResetError("Connection lost")
+
+        mgr._replace_worker = _fake_replace  # type: ignore[method-assign]
+        worker.rpc = _broken_rpc  # type: ignore[method-assign]
+        try:
+            await mgr.close_session("s1")
+            await asyncio.sleep(0.05)
+            assert replaced == [7]
+        finally:
+            await mgr.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_worker_rpc_cancel_during_lock_wait_preserves_alive(monkeypatch) -> None:
+    """Cancelling _WorkerHandle.rpc() while waiting for lock must not flip alive=False; EOFError must."""
+    from types import SimpleNamespace
+    from robots.rl.pool import manager as mgr_mod
+    from robots.rl.pool.manager import _WorkerHandle
+
+    async def _run() -> None:
+        proc = SimpleNamespace(poll=lambda: None, pid=12347, kill=lambda: None, wait=lambda timeout=5: 0)
+        writer = SimpleNamespace(close=lambda: None)
+        worker = _WorkerHandle(
+            worker_id=0,
+            gpu=0,
+            proc=proc,
+            reader=None,  # type: ignore[arg-type]
+            writer=writer,  # type: ignore[arg-type]
+            slots_capacity=8,
+        )
+
+        # 1. Cancel while waiting on worker.lock -> alive stays True!
+        async with worker.lock:
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(worker.rpc({"op": "close"}), timeout=0.03)
+        assert worker.alive is True
+
+        # 2. EOFError during actual send/recv -> alive becomes False!
+        async def _noop_send(_w, _p):
+            return None
+
+        async def _eof_recv(_r):
+            raise EOFError("0 bytes read")
+
+        monkeypatch.setattr(mgr_mod, "_async_send", _noop_send)
+        monkeypatch.setattr(mgr_mod, "_async_recv", _eof_recv)
+        with pytest.raises(EOFError):
+            await worker.rpc({"op": "close"})
+        assert worker.alive is False
+
+    asyncio.run(_run())
