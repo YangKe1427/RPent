@@ -44,11 +44,10 @@ _JAWS = ("left_inner_finger", "right_inner_finger")
 _GRIPPER_PATH = "Gripper/Robotiq_2F_85"
 _PAD_MESH = "Defeatured_2F_85_PAD_OPEN_fingertipsstep"
 
+# Balanced RTX preset: preserves denoiser/AA while cutting VRAM overhead.
 _FAST_KIT_FLAGS = (
-    "--/rtx/post/dlss/execMode=0",
     "--/rtx/ambientOcclusion/enabled=false",
     "--/rtx/reflections/enabled=false",
-    "--/rtx/directLighting/sampledLighting/enabled=false",
     "--/rtx-transient/resourcemanager/memoryBudget=0.04",
     "--/rtx/hydra/materialSyncLoads=true",
 )
@@ -59,6 +58,10 @@ _COMMON_KIT_FLAGS = (
     "--/physics/numThreads=2",
     "--/persistent/physics/numThreads=2",
 )
+# Multiple render passes after suppressed stepping flush DLAA/TAA temporal history
+# cleanly on moving wrist cameras and eliminate first-frame speckle noise.
+_RENDER_FLUSH_FRAMES = 3
+_MIN_COHORT_ENV_SPACING = 15.0
 
 
 def _resolve_render_quality(render_quality: str | None) -> str:
@@ -556,11 +559,12 @@ class RoboLabEpisodeRuntime:
     # ------------------------------------------------------------------
 
     def flush_render_if_dirty(self) -> None:
-        """Execute a single RTX render pass + camera readback when scene state changed."""
+        """Execute RTX render passes + camera readback when scene state changed."""
         if not self._render_dirty or self._scene is None:
             return
         env = self._scene
-        env.sim.render()
+        for _ in range(_RENDER_FLUSH_FRAMES):
+            env.sim.render()
         for name in self._active_cameras:
             sensor = env.scene[name]
             update_fn = getattr(sensor, "update", None)
@@ -911,6 +915,11 @@ class RoboLabEpisodeRuntime:
                 num_envs=num_envs,
                 use_fabric=True,
             )
+            if num_envs > 1 and hasattr(cfg.scene, "env_spacing"):
+                cfg.scene.env_spacing = max(
+                    float(getattr(cfg.scene, "env_spacing", 4.0) or 4.0),
+                    _MIN_COHORT_ENV_SPACING,
+                )
             step_dt = float(getattr(cfg.sim, "dt", 0.0)) * int(
                 getattr(cfg.decimation, "value", getattr(cfg, "decimation", 0))
             )

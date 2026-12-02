@@ -54,17 +54,24 @@ _COMMON_KIT_FLAGS = (
     "--/app/livestream/enabled=false",
     "--/physics/numThreads=2",
     "--/persistent/physics/numThreads=2",
+    # RoboDojo uses CPU PhysX with use_fabric=False while IsaacLab's headless
+    # rendering .kit disables updateToUsd and enables FabricSceneDelegate.
+    # Re-enable USD sync so Hydra/RTX renders live arm, gripper, and object motion.
+    "--/physics/updateToUsd=true",
+    "--/app/useFabricSceneDelegate=false",
+    "--/rtx/hydra/readTransformsFromFabricInRenderDelegate=false",
 )
-# Balanced RTX preset: keeps translucency enabled so glass/plastic bottles render cleanly.
+# Balanced RTX preset: preserves DLAA/denoiser & translucency while cutting VRAM.
 _FAST_KIT_FLAGS = (
-    "--/rtx/post/dlss/execMode=0",
     "--/rtx/ambientOcclusion/enabled=false",
     "--/rtx/reflections/enabled=false",
-    "--/rtx/directLighting/sampledLighting/enabled=false",
     "--/rtx-transient/resourcemanager/memoryBudget=0.04",
     "--/rtx/hydra/materialSyncLoads=true",
 )
 _FAST_CAMERA_RESOLUTION = [512, 384]
+# Multiple render passes after suppressed trajectory stepping flush DLAA/TAA
+# temporal history cleanly on moving wrist cameras (~17 ms/pass).
+_RENDER_FLUSH_FRAMES = 3
 
 
 def _resolve_render_quality(render_quality: str | None) -> str:
@@ -945,12 +952,13 @@ class RoboDojoEpisodeRuntime:
                 )
 
     def flush_render_if_dirty(self) -> None:
-        """Flush a single RTX render pass before camera observation readback."""
+        """Flush RTX render passes before camera observation readback."""
         if not self._render_dirty or self._env is None:
             return
         sim_ctx = _isaac_sim_ctx(self._env)
         if sim_ctx is not None:
-            sim_ctx.render()
+            for _ in range(_RENDER_FLUSH_FRAMES):
+                sim_ctx.render()
         scene = _isaac_scene(self._env)
         if scene is not None and hasattr(scene, "update"):
             scene.update(dt=0.0)
@@ -1302,11 +1310,7 @@ class RoboDojoEpisodeRuntime:
                 for k, v in (
                     ("enable_translucency", True),
                     ("enable_reflections", False),
-                    ("enable_global_illumination", False),
                     ("enable_ambient_occlusion", False),
-                    ("antialiasing_mode", "FXAA"),
-                    ("dlss_mode", 0),
-                    ("rendering_mode", "performance"),
                 ):
                     OmegaConf.update(env_cfg, f"sim.render.{k}", v, force_add=True)
             env = create_collect_env(env_cfg, self._app)
