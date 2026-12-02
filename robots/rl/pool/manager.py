@@ -519,12 +519,14 @@ class SimPoolManager:
         avoid_gpus: set[int] | None = None,
         task_key: str | None = None,
         task_slot_cap: int | None = None,
+        acquire_timeout_s: float | None = None,
     ) -> tuple[_WorkerHandle, _VramReservation | None]:
         """Acquire a live worker preferring matching active cohorts, warm task affinity, then free VRAM.
 
         Applies pre-open VRAM admission gating with NVML FIFO-drain reservation
         reconciliation when ``min_free_vram_mb > 0`` and GPU telemetry is available.
         """
+        acquire_start = time.monotonic()
         vram_wait_start: float | None = None
         last_wait_log = 0.0
         avoid = avoid_gpus or set()
@@ -560,8 +562,19 @@ class SimPoolManager:
                     cohort_match.pending_opens += 1
                     return cohort_match, None
                 if self.slots_per_worker > 1:
+                    if acquire_timeout_s is not None:
+                        elapsed = time.monotonic() - acquire_start
+                        if elapsed >= acquire_timeout_s:
+                            raise SimPoolCapacityError(
+                                f"SimPoolManager({self.environment}) cohort busy: "
+                                f"no idle worker or matching cohort for {task_key!r} "
+                                f"after {elapsed:.1f}s"
+                            )
+                        wait_s = min(0.5, max(0.05, acquire_timeout_s - elapsed))
+                    else:
+                        wait_s = 0.5
                     try:
-                        await asyncio.wait_for(self._slot_notify.wait(), timeout=0.5)
+                        await asyncio.wait_for(self._slot_notify.wait(), timeout=wait_s)
                     except asyncio.TimeoutError:
                         pass
                     continue
@@ -727,7 +740,11 @@ class SimPoolManager:
         return False
 
     async def open_session(
-        self, req: dict[str, Any], *, is_disconnected=None
+        self,
+        req: dict[str, Any],
+        *,
+        is_disconnected=None,
+        acquire_timeout_s: float | None = None,
     ) -> dict[str, Any]:
         if self._sleeping:
             raise RuntimeError("SimPoolManager is sleeping; call /pool/wake first")
@@ -741,6 +758,7 @@ class SimPoolManager:
                 avoid_gpus=avoid_gpus,
                 task_key=task_key,
                 task_slot_cap=task_slot_cap,
+                acquire_timeout_s=acquire_timeout_s,
             )
             sid = uuid4().hex
             cohort_id = req.get("cohort_id")
