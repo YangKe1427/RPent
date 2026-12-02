@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import signal
 import subprocess
@@ -83,6 +84,23 @@ def _probe_http_health(url: str, timeout_s: float = 2.0) -> dict[str, Any] | Non
     except Exception:
         pass
     return None
+
+
+def _probe_rpc_health(url: str, timeout_s: float = 2.0) -> dict[str, Any] | None:
+    del timeout_s
+    client = None
+    try:
+        client = make_rpc_client(url)
+        res = client.call("healthz")
+        return res if isinstance(res, dict) else {"ok": True}
+    except Exception:
+        return None
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
 
 
 def _wait_http_health(
@@ -173,6 +191,12 @@ def main() -> None:
         help="Optional comma-separated subset of simulators from YAML to launch",
     )
     args = parser.parse_args()
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        stream=sys.stdout,
+        force=True,
+    )
 
     cfg = yaml.safe_load(args.config.read_text())
     log_dir = Path(cfg["log_dir"])
@@ -201,6 +225,9 @@ def main() -> None:
     signal.signal(signal.SIGTERM, lambda *_: _shutdown(0))
 
     try:
+        # name -> (cmd, env, health_url, probe_kind) for non-blocking auto-restart
+        restartable_specs: dict[str, tuple[list[str], dict[str, str], str, str]] = {}
+
         # 1. Start local SAM3 backends + Sam3Pool (optional for sim-only nodes)
         sam3_pool_url: str | None = cfg.get("sam3_endpoint")
         if cfg.get("sam3"):
@@ -248,6 +275,7 @@ def main() -> None:
                         ),
                     )
                 )
+                restartable_specs[svc_name] = (sam3_cmd, sam3_env, url, "rpc")
             for url in backend_urls:
                 client = make_rpc_client(url)
                 wait_for_ready(client, timeout_s=240.0)
@@ -277,7 +305,14 @@ def main() -> None:
                 ("sam3_pool", _spawn("sam3_pool", pool_cmd, log_dir, common_env))
             )
             health_sam3_host = "127.0.0.1" if sam3_host == "0.0.0.0" else sam3_host
-            client = make_rpc_client(f"http://{health_sam3_host}:{pool_port}")
+            sam3_pool_health_url = f"http://{health_sam3_host}:{pool_port}"
+            restartable_specs["sam3_pool"] = (
+                pool_cmd,
+                common_env,
+                sam3_pool_health_url,
+                "rpc",
+            )
+            client = make_rpc_client(sam3_pool_health_url)
             wait_for_ready(client, timeout_s=60.0)
             client.close()
             logger.info(
@@ -287,7 +322,6 @@ def main() -> None:
             )
 
         # 2. Start warm simulator pools (optional on router-only nodes)
-        sim_specs: dict[str, tuple[list[str], dict[str, str], str]] = {}
         sim_procs: list[tuple[str, str, subprocess.Popen]] = []
         for sim_name, sim_cfg in (cfg.get("simulators") or {}).items():
             if only_sims is not None and sim_name not in only_sims:
@@ -306,7 +340,7 @@ def main() -> None:
             svc_name = f"pool_{sim_name}"
             proc = _spawn(svc_name, cmd, log_dir, sim_env)
             procs.append((svc_name, proc))
-            sim_specs[svc_name] = (cmd, sim_env, url)
+            restartable_specs[svc_name] = (cmd, sim_env, url, "http")
             sim_procs.append((sim_name, url, proc))
 
         for sim_name, url, proc in sim_procs:
@@ -345,10 +379,13 @@ def main() -> None:
                 cmd.extend(
                     ["--failover-cooldown-s", str(router_cfg["failover_cooldown_s"])]
                 )
-            proc = _spawn(f"router_{router_name}", cmd, log_dir, router_env)
-            procs.append((f"router_{router_name}", proc))
+            svc_name = f"router_{router_name}"
+            proc = _spawn(svc_name, cmd, log_dir, router_env)
+            procs.append((svc_name, proc))
             health_host = "127.0.0.1" if router_host == "0.0.0.0" else router_host
-            router_procs.append((router_name, f"http://{health_host}:{port}", proc))
+            router_url = f"http://{health_host}:{port}"
+            restartable_specs[svc_name] = (cmd, router_env, router_url, "http")
+            router_procs.append((router_name, router_url, proc))
 
         for router_name, url, proc in router_procs:
             status = _wait_http_health(url, proc, timeout_s=120.0)
@@ -356,7 +393,7 @@ def main() -> None:
 
         logger.info("ALL SERVICES READY. Monitoring child processes...")
         restart_history: dict[str, list[float]] = {}
-        # Non-blocking restart state machine: never stalls supervision of sibling pools.
+        # Non-blocking restart state machine: never stalls supervision of sibling services.
         pending_restarts: dict[str, dict[str, Any]] = {}
         max_restarts_window = 10
         window_s = 1800.0
@@ -365,16 +402,17 @@ def main() -> None:
         while True:
             now = time.monotonic()
 
-            # Advance any in-flight simulator restarts without blocking the supervisor loop.
+            # Advance any in-flight restarts without blocking the supervisor loop.
             for name in list(pending_restarts):
                 st = pending_restarts[name]
                 if st["phase"] == "backoff":
                     if now >= st["start_at"]:
-                        cmd, sim_env, url = sim_specs[name]
-                        new_proc = _spawn(name, cmd, log_dir, sim_env)
+                        cmd, svc_env, url, probe_kind = restartable_specs[name]
+                        new_proc = _spawn(name, cmd, log_dir, svc_env)
                         procs[st["idx"]] = (name, new_proc)
                         st["phase"] = "health"
                         st["proc"] = new_proc
+                        st["probe_kind"] = probe_kind
                         st["deadline"] = now + health_timeout_s
                 elif st["phase"] == "health":
                     proc = st["proc"]
@@ -386,7 +424,11 @@ def main() -> None:
                         )
                         pending_restarts.pop(name, None)
                         continue
-                    status = _probe_http_health(st["url"], timeout_s=2.0)
+                    status = (
+                        _probe_rpc_health(st["url"], timeout_s=2.0)
+                        if st.get("probe_kind") == "rpc"
+                        else _probe_http_health(st["url"], timeout_s=2.0)
+                    )
                     if status is not None:
                         logger.info(
                             "Restarted %s ready at %s: %s", name, st["url"], status
@@ -394,7 +436,7 @@ def main() -> None:
                         pending_restarts.pop(name, None)
                     elif now >= st["deadline"]:
                         logger.error(
-                            "Restarted %s timed out waiting for %s/health after %.0fs; "
+                            "Restarted %s timed out waiting for %s after %.0fs; "
                             "killing hung process to retry cleanly",
                             name,
                             st["url"],
@@ -408,7 +450,7 @@ def main() -> None:
                     continue
                 code = proc.poll()
                 if code is not None:
-                    if name in sim_specs:
+                    if name in restartable_specs:
                         hist = [
                             ts
                             for ts in restart_history.get(name, [])
@@ -416,16 +458,16 @@ def main() -> None:
                         ]
                         if len(hist) >= max_restarts_window:
                             raise RuntimeError(
-                                f"Simulator pool {name} crashed {len(hist)} times within "
+                                f"Service {name} crashed {len(hist)} times within "
                                 f"{int(window_s)}s (last exit code {code}); aborting crash loop"
                             )
                         backoff_s = min(60.0, 2.0 * (2 ** min(len(hist), 5)))
                         hist.append(now)
                         restart_history[name] = hist
-                        _, _, url = sim_specs[name]
+                        _, _, url, probe_kind = restartable_specs[name]
                         logger.error(
-                            "Simulator pool %s exited with code %s; scheduling restart in %.1fs "
-                            "(attempt %d/%d in %ds window) without blocking healthy pools",
+                            "Service %s exited with code %s; scheduling restart in %.1fs "
+                            "(attempt %d/%d in %ds window) without blocking sibling services",
                             name,
                             code,
                             backoff_s,
@@ -438,6 +480,7 @@ def main() -> None:
                             "idx": idx,
                             "start_at": now + backoff_s,
                             "url": url,
+                            "probe_kind": probe_kind,
                         }
                     else:
                         raise RuntimeError(
