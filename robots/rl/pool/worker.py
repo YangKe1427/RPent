@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import gc
 import os
 import pickle
@@ -339,6 +340,7 @@ def _run_worker(args: argparse.Namespace) -> None:
         libero_type=args.libero_type,
         gpu=args.gpu,
     )
+    sessions = {}
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         host.start(scratch_dir=Path(args.socket).parent / f"worker-{args.worker_id}")
@@ -354,16 +356,38 @@ def _run_worker(args: argparse.Namespace) -> None:
                 break
             op = cmd.get("op")
             if op == "shutdown":
-                host.close()
                 _send_msg(sock, {"ok": True, "result": {"shutdown": True}})
                 break
             try:
+                sid = (
+                    cmd.get("session_id", "")
+                    if host._backend.session_capacity() > 1
+                    else ""
+                )
                 if op == "open":
-                    result = host.open(cmd)
+                    if (
+                        sid in sessions
+                        or len(sessions) >= host._backend.session_capacity()
+                    ):
+                        raise RuntimeError("No available simulator lane")
+                    session = (
+                        copy.copy(host)
+                        if host._backend.session_capacity() > 1
+                        else host
+                    )
+                    sessions[sid] = session
+                    try:
+                        result = session.open(cmd)
+                    except BaseException:
+                        sessions.pop(sid).close()
+                        raise
                 elif op == "execute":
-                    result = host.execute(cmd)
+                    result = sessions[sid].execute(cmd)
                 elif op == "close":
-                    result = host.close()
+                    session = sessions.pop(sid, None)
+                    result = (
+                        session.close() if session is not None else {"closed": False}
+                    )
                 else:
                     raise ValueError(f"Unknown worker op: {op}")
                 _send_msg(sock, {"ok": True, "result": result})
@@ -378,6 +402,9 @@ def _run_worker(args: argparse.Namespace) -> None:
                 )
     finally:
         try:
+            for session in sessions.values():
+                if session is not host:
+                    session.close()
             host.shutdown()
         finally:
             sock.close()

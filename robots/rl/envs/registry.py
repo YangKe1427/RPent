@@ -40,6 +40,14 @@ class WorkerBackend:
 
     needs_scratch_dir: bool = False
 
+    @classmethod
+    def session_capacity(cls) -> int:
+        return 1
+
+    @classmethod
+    def scene_key(cls, request: dict[str, Any]) -> str | None:
+        return None
+
     def preload(self, assets_path: str | None) -> None:
         """Import heavy simulator libraries once inside the warm worker process."""
 
@@ -319,6 +327,17 @@ class RoboDojoBackend(WorkerBackend):
 class RoboLabBackend(WorkerBackend):
     needs_scratch_dir: bool = True
 
+    @classmethod
+    def session_capacity(cls) -> int:
+        capacity = int(os.environ.get("RPENT_ROBOLAB_ENVS_PER_WORKER", "1"))
+        if capacity < 1:
+            raise ValueError("RPENT_ROBOLAB_ENVS_PER_WORKER must be positive")
+        return capacity
+
+    @classmethod
+    def scene_key(cls, request: dict[str, Any]) -> str | None:
+        return str(request["task"]["task_name"]) if cls.session_capacity() > 1 else None
+
     def start(self, host: Any, *, scratch_dir: Path | None = None) -> None:
         from robots.robolab.episode_server import RoboLabEpisodeRuntime
 
@@ -336,6 +355,17 @@ class RoboLabBackend(WorkerBackend):
         output_dir: str | None = None,
     ) -> Any:
         assert host._robolab_runtime is not None
+        if self.session_capacity() > 1:
+            if record_artifacts:
+                raise ValueError(
+                    "Native HDF5 recording requires the single-episode RoboLab backend"
+                )
+            return host._robolab_runtime.open_independent_episode(
+                task=str(task["task_name"]),
+                seed=int(task["seed"]),
+                max_episode_steps=max_episode_steps,
+                num_envs=self.session_capacity(),
+            )
         return host._robolab_runtime.open_episode(
             task=str(task["task_name"]),
             seed=int(task["seed"]),
@@ -347,8 +377,12 @@ class RoboLabBackend(WorkerBackend):
 
     def close_episode(self, host: Any) -> None:
         if host._robolab_runtime is not None:
+            if self.session_capacity() > 1:
+                if host._env is not None:
+                    host._robolab_runtime.release_independent_episode(host._env)
+            else:
+                host._robolab_runtime.close_episode()
             host._env = None
-            host._robolab_runtime.close_episode()
 
     def shutdown(self, host: Any) -> None:
         if host._robolab_runtime is not None:

@@ -186,7 +186,16 @@ def _run_native_probe():
 
         moved_rpy = primitive.robot_state()["pose"]["orientation_rpy"]
         moved_rpy[2] += 0.15
-        move = primitive.move_to(orientation_rpy=moved_rpy)
+        # The RoboLab backend also supports releases with periodic rendering.
+        with patch.object(
+            episode.env.sim, "render", wraps=episode.env.sim.render
+        ) as render:
+            move = primitive.move_to(orientation_rpy=moved_rpy)
+            if getattr(episode.env.cfg, "render_on_visual_request", False):
+                render.assert_not_called()
+                for camera in CAMERAS:
+                    primitive.capture(camera)
+                render.assert_called_once()
         assert move.data["status"] == "reached"
         assert episode.get_status()["step"] > 0
         errors, _ = _table_ray_errors(episode, primitive, "wrist_cam", table_path)

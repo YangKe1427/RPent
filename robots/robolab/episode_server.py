@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -52,6 +53,7 @@ def _numpy(value) -> np.ndarray:
     return value.detach().cpu().numpy()
 
 
+@lru_cache(maxsize=8)
 def _pad_offsets(usd_path: str) -> np.ndarray:
     """Read each opposed contact-pad centre in its own rigid jaw frame."""
     from pxr import Gf, Usd, UsdGeom
@@ -137,17 +139,28 @@ def episode_status(step: int, step_limit: int, verdict: bool | None) -> dict[str
 class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
     """Expose only measurements and one acknowledged absolute-IK action."""
 
-    def __init__(self, env, instruction: str, meta: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        env,
+        instruction: str,
+        meta: dict[str, Any],
+        *,
+        camera_scene=None,
+        camera_index: int = 0,
+    ) -> None:
         from pxr import UsdGeom
 
         super().__init__()
         self.env = env
+        self._released = False
+        self._camera_scene = camera_scene if camera_scene is not None else env.scene
+        self._camera_index = camera_index
         self.meta = {
             **meta,
             "camera_dimensions": {
                 name: {
-                    "height": env.scene[name].data.output["rgb"].shape[1],
-                    "width": env.scene[name].data.output["rgb"].shape[2],
+                    "height": self._camera_scene[name].cfg.height,
+                    "width": self._camera_scene[name].cfg.width,
                 }
                 for name in CAMERAS
             },
@@ -227,6 +240,8 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
         }
 
     def get_status(self) -> dict[str, Any]:
+        if self._released:
+            raise RuntimeError("This RoboLab session has closed")
         verdict = self.env.get_env_results()[0]["success"]
         return episode_status(self.step_count, self.meta["max_episode_steps"], verdict)
 
@@ -249,9 +264,13 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
         }
 
     def get_obs(self) -> dict[str, Any]:
+        status = self.get_status()
+        if getattr(self.env.cfg, "render_on_visual_request", False):
+            self.env.render_visual_observation()
         frames = {}
         for name in CAMERAS:
-            data = self.env.scene[name].data
+            data = self._camera_scene[name].data
+            i = self._camera_index
             camera_to_world = np.eye(4)
             if name == "wrist_cam":
                 # IsaacLab 2.2 reads camera poses from USD, which retains the
@@ -267,18 +286,18 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
                 )
             else:
                 camera_to_world[:3, :3] = rotation_from_wxyz(
-                    _numpy(data.quat_w_opengl[0])
+                    _numpy(data.quat_w_opengl[i])
                 ).as_matrix()
-                camera_to_world[:3, 3] = _numpy(data.pos_w[0])
+                camera_to_world[:3, 3] = _numpy(data.pos_w[i])
             frames[name] = {
-                "color": _numpy(data.output["rgb"][0, ..., :3]),
+                "color": _numpy(data.output["rgb"][i, ..., :3]),
                 "distance_to_image_plane": _numpy(
-                    data.output["distance_to_image_plane"][0, ..., 0]
+                    data.output["distance_to_image_plane"][i, ..., 0]
                 ),
-                "intrinsic_matrix": _numpy(data.intrinsic_matrices[0]),
+                "intrinsic_matrix": _numpy(data.intrinsic_matrices[i]),
                 "camera_to_world": camera_to_world,
             }
-        return {"vision": frames, "status": self.get_status()}
+        return {"vision": frames, "status": status}
 
     def step_to(self, xyz, quaternion_wxyz, opening, expected_step) -> dict[str, Any]:
         """Validate a world setpoint, advance once, and return measured state."""
@@ -390,6 +409,71 @@ class RoboLabEpisodeRuntime:
         self._scene = None
         self._scratch: TemporaryDirectory[str] | None = None
         self._scene_failed = False
+        self._independent = None
+        self._task = None
+        self._leased: dict[int, RoboLabEpisodeEnvFacade] = {}
+
+    def open_independent_episode(
+        self, *, task: str, seed: int, max_episode_steps: int, num_envs: int = 8
+    ) -> RoboLabEpisodeEnvFacade:
+        """Lease one independently clocked lane of a same-task Isaac worker."""
+        from robolab.constants import set_output_dir
+        from robolab.core.environments.independent import IndependentRoboLab
+        from robolab.core.task.instruction import instruction_text
+
+        if max_episode_steps < 1 or num_envs < 1:
+            raise ValueError("Episode limit and environment count must be positive")
+        if self._independent is not None and (
+            task != self._task or num_envs != len(self._independent.lanes)
+        ):
+            if self._leased:
+                raise ValueError(
+                    "Active lanes require the same task and number of environments"
+                )
+            self._independent.close()
+            self._independent = None
+        if self._independent is None:
+            _install_contact_object_guard()
+            if self._scratch_dir is not None:
+                set_output_dir(str(self._scratch_dir))
+            self._independent = IndependentRoboLab.for_task(
+                task, seed=seed, num_envs=num_envs
+            )
+            self._task = task
+        group = self._independent
+        available = sorted(set(range(len(group.lanes))) - self._leased.keys())
+        if not available:
+            raise RuntimeError("All RoboLab lanes are occupied")
+        i = available[0]
+        lane = group.lanes[i]
+        lane.max_episode_length = max(
+            max_episode_steps, int(np.ceil(lane.cfg.episode_length_s / lane.step_dt))
+        )
+        lane.reset(seed)
+        facade = RoboLabEpisodeEnvFacade(
+            lane,
+            instruction_text(lane.cfg.instruction),
+            {
+                "task": task,
+                "seed": seed,
+                "max_episode_steps": max_episode_steps,
+                "native_max_episode_steps": lane.max_episode_length,
+                "device_id": self.device,
+                "num_envs": num_envs,
+                "env_id": i,
+            },
+            camera_scene=group.scene,
+            camera_index=i,
+        )
+        self._leased[i] = facade
+        return facade
+
+    def release_independent_episode(self, facade: RoboLabEpisodeEnvFacade) -> None:
+        """Release only the lane leased to this facade."""
+        index = facade.meta["env_id"]
+        if self._leased.get(index) is facade:
+            del self._leased[index]
+            facade._released = True
 
     def open_episode(
         self, *, task: str, seed: int, max_episode_steps: int, save_dir: Path | None
@@ -435,6 +519,8 @@ class RoboLabEpisodeRuntime:
                 )
             if not native_recording:
                 cfg.recorders = None
+                if hasattr(cfg, "render_on_visual_request"):
+                    cfg.render_on_visual_request = True
             for name in CAMERAS:
                 camera = getattr(cfg.scene, name)
                 camera.data_types = list(
@@ -495,6 +581,10 @@ class RoboLabEpisodeRuntime:
     def close(self) -> None:
         """Release the scene and Isaac application."""
         try:
+            if self._independent is not None:
+                self._independent.close()
+                self._independent = None
+                self._leased.clear()
             self._release_scene()
         finally:
             if self._app is not None:

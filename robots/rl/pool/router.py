@@ -100,7 +100,12 @@ class SimPoolRouter:
                 resp = await self._client.get(f"{url}/health", timeout=15.0)
                 resp.raise_for_status()
                 data = resp.json()
-                target = int(data.get("workers_target", data.get("workers_total", 0)))
+                target = int(
+                    data.get(
+                        "session_capacity",
+                        data.get("workers_target", data.get("workers_total", 0)),
+                    )
+                )
                 if target > 0:
                     self._capacity[url] = target
                 if data.get("ok") and not data.get("sleeping"):
@@ -125,6 +130,7 @@ class SimPoolRouter:
             "ok": ok,
             "environment": self.environment,
             "workers_target": sum(int(r.get("workers_target", 0)) for r in rows),
+            "session_capacity": sum(self._capacity.values()),
             "workers_total": sum(int(r.get("workers_total", 0)) for r in rows),
             "workers_idle": sum(int(r.get("workers_idle", 0)) for r in rows),
             "active_sessions": sum(int(r.get("active_sessions", 0)) for r in rows),

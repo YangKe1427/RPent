@@ -57,6 +57,9 @@ class _WorkerHandle:
     busy: bool = False
     alive: bool = True
     replaced: bool = False
+    retiring: bool = False
+    leases: int = 0
+    scene_key: str | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     scratch_dir: Path | None = None
 
@@ -129,6 +132,7 @@ class SimPoolManager:
         self.max_episodes_per_worker = max_episodes_per_worker
         self.sleepable = sleepable
         self.max_concurrent_spawns = max_concurrent_spawns
+        self._capacity_per_worker = self._spec.backend_cls.session_capacity()
         self.log_dir = log_dir
 
         default_min_gb, default_est_gb = self._spec.default_vram_policy_gb
@@ -187,9 +191,7 @@ class SimPoolManager:
         )
         await asyncio.gather(
             *(
-                self._spawn_worker(
-                    self.gpus[i % len(self.gpus)] if self.gpus else None
-                )
+                self._spawn_worker(self.gpus[i % len(self.gpus)] if self.gpus else None)
                 for i in range(self.num_workers)
             )
         )
@@ -347,6 +349,10 @@ class SimPoolManager:
             return
         handle.replaced = True
         self._workers.discard(handle)
+        for sid, owner in list(self._sessions.items()):
+            if owner is handle:
+                self._sessions.pop(sid, None)
+                self._session_cohorts.pop(sid, None)
         handle.kill()
         if not self._shutting_down and not self._sleeping:
             try:
@@ -377,6 +383,7 @@ class SimPoolManager:
         is_disconnected=None,
         *,
         avoid_gpus: set[int] | None = None,
+        scene_key: str | None = None,
     ) -> tuple[_WorkerHandle, _VramReservation | None]:
         """Acquire a live idle worker preferring the GPU with the most free VRAM.
 
@@ -410,9 +417,7 @@ class SimPoolManager:
                     continue
                 self._idle.put_nowait(first)
 
-            free_mib = (
-                await self._vram_monitor.get_free_mib() if want_vram else {}
-            )
+            free_mib = await self._vram_monitor.get_free_mib() if want_vram else {}
 
             if is_disconnected is not None and await is_disconnected():
                 raise asyncio.CancelledError(
@@ -425,7 +430,7 @@ class SimPoolManager:
                 cand = self._idle.get_nowait()
                 if not cand.alive or cand.proc.poll() is not None:
                     asyncio.create_task(self._replace_worker(cand))
-                else:
+                elif not cand.retiring:
                     live_candidates.append(cand)
 
             if not live_candidates:
@@ -435,6 +440,14 @@ class SimPoolManager:
                 w.gpu is not None and w.gpu in free_mib for w in live_candidates
             )
 
+            candidates = [
+                w for w in live_candidates if w.leases == 0 or w.scene_key == scene_key
+            ]
+            if not candidates:
+                for cand in live_candidates:
+                    self._idle.put_nowait(cand)
+                await self._sleep_cancellable(0.05, is_disconnected)
+                continue
             if has_gpu_telemetry:
                 self._pending_vram.reconcile(free_mib)
 
@@ -446,13 +459,14 @@ class SimPoolManager:
                 if self.min_free_vram_mb > 0.0:
                     eligible = [
                         w
-                        for w in live_candidates
-                        if w.gpu is None
+                        for w in candidates
+                        if w.leases
+                        or w.gpu is None
                         or w.gpu not in free_mib
                         or _eff_free(w) >= self.min_free_vram_mb
                     ]
                 else:
-                    eligible = live_candidates
+                    eligible = candidates
 
                 if not eligible:
                     idle_gpus = sorted(
@@ -497,24 +511,33 @@ class SimPoolManager:
                     eligible,
                     key=lambda w: (
                         0 if (w.gpu is not None and w.gpu in avoid) else 1,
+                        -w.leases,
                         _eff_free(w),
                     ),
                 )
             else:
                 non_avoid = [
-                    w for w in live_candidates if w.gpu is None or w.gpu not in avoid
+                    w for w in candidates if w.gpu is None or w.gpu not in avoid
                 ]
-                chosen = non_avoid[0] if non_avoid else live_candidates[0]
+                chosen = min(non_avoid or candidates, key=lambda w: w.leases)
 
             for cand in live_candidates:
                 if cand is not chosen:
                     self._idle.put_nowait(cand)
 
             reserve_token: _VramReservation | None = None
-            if chosen.gpu is not None and self.open_est_vram_mb > 0.0:
+            if (
+                not chosen.leases
+                and chosen.gpu is not None
+                and self.open_est_vram_mb > 0.0
+            ):
                 reserve_token = self._pending_vram.reserve(
                     chosen.gpu, self.open_est_vram_mb, free_mib
                 )
+            chosen.leases += 1
+            chosen.scene_key = scene_key
+            if chosen.leases < self._capacity_per_worker:
+                self._idle.put_nowait(chosen)
             return chosen, reserve_token
 
     async def open_session(
@@ -525,7 +548,9 @@ class SimPoolManager:
         avoid_gpus: set[int] = set()
         for attempt in range(self.open_oom_retries + 1):
             worker, reserve_token = await self._acquire_idle_worker(
-                is_disconnected, avoid_gpus=avoid_gpus
+                is_disconnected,
+                avoid_gpus=avoid_gpus,
+                scene_key=self._spec.backend_cls.scene_key(req),
             )
             sid = uuid4().hex
             cohort_id = req.get("cohort_id")
@@ -534,7 +559,7 @@ class SimPoolManager:
             closed_cleanly = False
             try:
                 try:
-                    result = await worker.rpc({"op": "open", **req})
+                    result = await worker.rpc({**req, "op": "open", "session_id": sid})
                 finally:
                     self._pending_vram.release(worker.gpu, reserve_token)
                 if sid not in self._sessions or worker.replaced:
@@ -587,9 +612,9 @@ class SimPoolManager:
 
                 if not worker.replaced and worker.alive and worker.proc.poll() is None:
                     try:
-                        await worker.rpc({"op": "close"})
+                        await worker.rpc(self._close_command(sid))
                         if not worker.replaced and worker.alive:
-                            await self._idle.put(worker)
+                            self._release_lane(worker)
                     except Exception:
                         asyncio.create_task(self._replace_worker(worker))
                 else:
@@ -605,7 +630,12 @@ class SimPoolManager:
             raise KeyError(f"Unknown session {sid}")
         try:
             return await worker.rpc(
-                {"op": "execute", "name": name, "arguments": arguments}
+                {
+                    "op": "execute",
+                    "session_id": sid,
+                    "name": name,
+                    "arguments": arguments,
+                }
             )
         except Exception as exc:
             if is_oom_or_crash_error(exc, worker):
@@ -630,6 +660,19 @@ class SimPoolManager:
             )
         return {"cohort_id": cohort_id, "closed": len(sids)}
 
+    def _close_command(self, sid: str) -> dict[str, str]:
+        return (
+            {"op": "close", "session_id": sid}
+            if self._capacity_per_worker > 1
+            else {"op": "close"}
+        )
+
+    def _release_lane(self, worker: _WorkerHandle) -> None:
+        was_full = worker.leases >= self._capacity_per_worker
+        worker.leases -= 1
+        if was_full and not worker.replaced and not worker.retiring:
+            self._idle.put_nowait(worker)
+
     async def close_session(self, sid: str) -> dict[str, Any]:
         self._session_cohorts.pop(sid, None)
         worker = self._sessions.pop(sid, None)
@@ -637,19 +680,27 @@ class SimPoolManager:
             return {"closed": False, "already_closed": True}
         worker.episodes += 1
         at_limit = 0 < self.max_episodes_per_worker <= worker.episodes
+        if at_limit:
+            worker.retiring = True
         unavailable = (
-            not worker.alive or worker.busy or worker.proc.poll() is not None
+            not worker.alive
+            or (worker.busy and self._capacity_per_worker == 1)
+            or worker.proc.poll() is not None
         )
         if worker.replaced or unavailable:
             asyncio.create_task(self._replace_worker(worker))
             return {"closed": True, "recycled": True}
         try:
-            await asyncio.wait_for(worker.rpc({"op": "close"}), timeout=30.0)
-            if at_limit:
+            closing = worker.rpc(self._close_command(sid))
+            if self._capacity_per_worker == 1:
+                await asyncio.wait_for(closing, timeout=30.0)
+            else:
+                await closing
+            if at_limit and (self._capacity_per_worker == 1 or worker.leases <= 1):
                 asyncio.create_task(self._replace_worker(worker))
                 return {"closed": True, "recycled": True}
             if not worker.replaced and worker.alive:
-                await self._idle.put(worker)
+                self._release_lane(worker)
             return {"closed": True, "recycled": False}
         except Exception:
             asyncio.create_task(self._replace_worker(worker))
@@ -714,7 +765,10 @@ class SimPoolManager:
             "environment": self.environment,
             "workers_target": self.num_workers,
             "workers_total": len(self._workers),
-            "workers_idle": self._idle.qsize(),
+            "workers_idle": sum(
+                w.alive and not w.retiring and w.leases == 0 for w in self._workers
+            ),
+            "session_capacity": self.num_workers * self._capacity_per_worker,
             "active_sessions": len(self._sessions),
             "sleepable": self.sleepable,
             "sleeping": self._sleeping,

@@ -447,6 +447,60 @@ def test_robolab_finalizes_episode_before_recycling_worker() -> None:
     asyncio.run(scenario())
 
 
+def test_robolab_sessions_share_one_worker_and_wait_for_matching_scene(monkeypatch):
+    monkeypatch.setenv("RPENT_ROBOLAB_ENVS_PER_WORKER", "2")
+
+    async def run():
+        manager = SimPoolManager(
+            environment="robolab",
+            gpus=[],
+            num_workers=1,
+            sim_python="python",
+            sam3_endpoint=None,
+            min_free_vram_gb=0,
+            open_est_vram_gb=0,
+        )
+        session_ids = set()
+        worker = _WorkerHandle(0, None, SimpleNamespace(poll=lambda: None), None, None)
+
+        async def rpc(request):
+            sid = request["session_id"]
+            if request["op"] == "open":
+                session_ids.add(sid)
+            elif request["op"] == "close":
+                session_ids.remove(sid)
+            else:
+                assert sid in session_ids
+            return {}
+
+        worker.rpc = rpc
+        manager._workers.add(worker)
+        manager._idle.put_nowait(worker)
+        try:
+            task_a = {"task": {"task_name": "A"}}
+            first, second = await asyncio.gather(
+                manager.open_session(task_a), manager.open_session(task_a)
+            )
+            assert len(session_ids) == manager.health()["session_capacity"] == 2
+            wait_b = asyncio.create_task(
+                manager.open_session({"task": {"task_name": "B"}})
+            )
+            await manager.close_session(first["session_id"])
+            await asyncio.sleep(0.06)
+            assert not wait_b.done()
+            await manager.execute(second["session_id"], "view_env", {})
+            await manager.close_session(second["session_id"])
+            third = await asyncio.wait_for(wait_b, timeout=2)
+            assert session_ids == {third["session_id"]}
+            await manager.close_session(third["session_id"])
+            assert manager.health()["workers_idle"] == 1
+        finally:
+            manager._workers.clear()
+            await manager.shutdown()
+
+    asyncio.run(run())
+
+
 def test_sim_pool_vram_aware_placement_and_capacity_wait() -> None:
     """Layer 1: select GPU with highest effective free VRAM and reject with 503 capacity error on timeout."""
     from robots.rl.server import SimPoolCapacityError, SimPoolManager, _WorkerHandle
@@ -545,8 +599,12 @@ def test_sim_pool_post_oom_gpu_switch_and_execute_oom_recycle() -> None:
 
         mgr._replace_worker = _fake_replace  # type: ignore[method-assign]
 
-        w0 = _WorkerHandle(0, 0, SimpleNamespace(poll=lambda: None, kill=lambda: None), None, None)
-        w1 = _WorkerHandle(1, 1, SimpleNamespace(poll=lambda: None, kill=lambda: None), None, None)
+        w0 = _WorkerHandle(
+            0, 0, SimpleNamespace(poll=lambda: None, kill=lambda: None), None, None
+        )
+        w1 = _WorkerHandle(
+            1, 1, SimpleNamespace(poll=lambda: None, kill=lambda: None), None, None
+        )
 
         async def _rpc_w0(payload):
             if payload["op"] == "open":
@@ -655,7 +713,9 @@ def test_sim_pool_pending_vram_identity_fifo_drain_reconciliation() -> None:
             await mgr._idle.put(_make_worker(i, hold=True))
         await mgr._idle.put(_make_worker(4, hold=False))
 
-        wave_tasks = [asyncio.create_task(mgr.open_session({"task": {}})) for _ in range(4)]
+        wave_tasks = [
+            asyncio.create_task(mgr.open_session({"task": {}})) for _ in range(4)
+        ]
         await asyncio.wait_for(wave_started.wait(), timeout=2.0)
         assert mgr._pending_open_vram_mb.get(0, 0.0) == pytest.approx(8.0 * 1024.0)
 
@@ -685,12 +745,19 @@ def test_sim_pool_router_cross_host_failover_and_cooldown() -> None:
             if request.url.path == "/health":
                 return httpx.Response(
                     200,
-                    json={"ok": True, "workers_target": 4, "workers_total": 4, "workers_idle": 4},
+                    json={
+                        "ok": True,
+                        "workers_target": 4,
+                        "workers_total": 4,
+                        "workers_idle": 4,
+                    },
                 )
             if request.url.path == "/sessions/open":
                 attempts.append(host)
                 if host == "http://host-a:28552":
-                    return httpx.Response(503, json={"detail": "GPU VRAM below 5.0 GiB"})
+                    return httpx.Response(
+                        503, json={"detail": "GPU VRAM below 5.0 GiB"}
+                    )
                 return httpx.Response(200, json={"session_id": "ok-b"})
             return httpx.Response(200, json={"closed": True})
 
