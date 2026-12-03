@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any
 
 from robots.rl.envs.registry import all_env_names, get_env_spec
+from robots.rl.pool.errors import WorkerRestartRequired
 from rpent.utils.logging import get_logger
 
 logger = get_logger("rl_sim_pool")
@@ -594,6 +595,8 @@ def _run_worker(args: argparse.Namespace) -> None:
                     "error": f"{type(exc).__name__}: {exc}",
                     "traceback": traceback.format_exc(),
                 }
+                if isinstance(exc, WorkerRestartRequired):
+                    err_reply["restart_required"] = True
                 if req_id is not None:
                     err_reply["req_id"] = req_id
                 _send_msg(sock, err_reply)

@@ -31,6 +31,7 @@ if __package__ in (None, ""):
 
 import numpy as np  # noqa: E402
 
+from robots.rl.pool.errors import WorkerRestartRequired  # noqa: E402
 from robots.robolab.access import CAMERAS, require_isaac_eula  # noqa: E402
 from robots.robolab.geometry import inner_pad_center, root_control_action  # noqa: E402
 from rpent.utils.logging import get_logger  # noqa: E402
@@ -982,9 +983,7 @@ class RoboLabEpisodeRuntime:
         if max_episode_steps <= 0:
             raise ValueError("max episode steps must be positive")
         if self._scene_failed:
-            raise RuntimeError(
-                "RoboLab scene initialization failed; restart the worker"
-            )
+            raise WorkerRestartRequired("RoboLab scene initialization failed")
 
         import copy
         import hashlib
@@ -1094,8 +1093,6 @@ class RoboLabEpisodeRuntime:
                 f"Cannot switch RoboLab scene to {task!r} while "
                 f"{len(self._slot_to_session)} Cohort slots remain open"
             )
-        self._release_scene()
-
         if independent:
             try:
                 from robolab.core.environments.independent import IndependentRoboLab
@@ -1109,6 +1106,7 @@ class RoboLabEpisodeRuntime:
                 ) from exc
 
         try:
+            self._release_scene()
             if save_dir is None:
                 self._scratch = TemporaryDirectory(
                     prefix="episode-", dir=self._scratch_dir
@@ -1262,12 +1260,17 @@ class RoboLabEpisodeRuntime:
                 runtime=self,
                 effective_slots=self._scene_num_envs,
             )
-        except BaseException:
+        except BaseException as exc:
             self._scene_failed = True
             try:
                 self._release_scene()
             except Exception:
                 logger.exception("RoboLab could not release a failed scene")
+            if isinstance(exc, Exception):
+                raise WorkerRestartRequired(
+                    f"RoboLab could not initialize scene {task!r}: "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
             raise
 
     def _release_scene(self) -> None:
@@ -1327,11 +1330,6 @@ class RoboLabEpisodeRuntime:
         if slot_id is not None:
             self._slot_to_session.pop(slot_id, None)
             self._slot_last_action.pop(slot_id, None)
-        if self._scene_failed:
-            self._release_scene()
-            raise RuntimeError(
-                "RoboLab scene initialization failed; restart the worker"
-            )
 
     def close_episode(self) -> None:
         """Release the active single-slot episode while keeping the scene warm if healthy."""

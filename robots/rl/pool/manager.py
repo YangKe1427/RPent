@@ -31,6 +31,7 @@ from typing import Any
 from uuid import uuid4
 
 from robots.rl.envs.registry import DEFAULT_VRAM_POLICY_GB, get_env_spec
+from robots.rl.pool.errors import WorkerRestartRequired
 from robots.rl.pool.vram import (
     SimPoolCapacityError,
     _GpuVramMonitor,
@@ -74,6 +75,7 @@ class _WorkerHandle:
     needs_recycle: bool = False
     active_task_key: str | None = None
     last_task_key: str | None = None
+    restart_reason: str | None = None
 
     @property
     def busy_slots(self) -> int:
@@ -84,6 +86,10 @@ class _WorkerHandle:
 
     async def rpc(self, payload: dict[str, Any]) -> dict[str, Any]:
         async with self.lock:
+            if self.restart_reason is not None:
+                raise WorkerRestartRequired(self.restart_reason)
+            if not self.alive:
+                raise EOFError("Worker connection is closed")
             self.busy = True
             try:
                 await _async_send(self.writer, payload)
@@ -94,8 +100,13 @@ class _WorkerHandle:
                 raise
             finally:
                 self.busy = False
-        if not reply.get("ok"):
-            raise RuntimeError(reply.get("error", "worker error"))
+            if not reply.get("ok"):
+                message = reply.get("error", "worker error")
+                if reply.get("restart_required"):
+                    self.alive = False
+                    self.restart_reason = message
+                    raise WorkerRestartRequired(message)
+                raise RuntimeError(message)
         return reply["result"]
 
     def kill(self) -> None:
@@ -861,9 +872,12 @@ class SimPoolManager:
                 self._session_record_artifacts.pop(sid, None)
                 worker.pending_opens = max(0, worker.pending_opens - 1)
                 worker.active_sessions.discard(sid)
-                if is_oom_or_crash_error(exc, worker):
+                restart_required = isinstance(exc, WorkerRestartRequired)
+                if restart_required or is_oom_or_crash_error(exc, worker):
                     asyncio.create_task(self._replace_worker(worker))
                     self._vram_monitor.invalidate()
+                    if restart_required and not is_oom_or_crash_error(exc):
+                        raise
                     if worker.gpu is not None:
                         avoid_gpus.add(worker.gpu)
                     if attempt < self.open_oom_retries:

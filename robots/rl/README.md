@@ -51,7 +51,7 @@ robots/rl/server.py  (thin CLI + re-export facade over robots/rl/pool/)
    When a client sends `Accept: application/vnd.rpent.execute+octet-stream`, both `POST /sessions/open` and `POST /sessions/{sid}/execute` stream a length-prefixed binary frame (`[u32 meta_len][utf8 JSON meta][u32 num_images][u32 img_len][raw PNG bytes]...`), with Base64 JSON fallback when not requested. `EpisodeConversation` stores lightweight `rpent-image://<fid>` placeholders plus raw PNG `bytes` references without eager Base64 encoding or deep copies across turns.
 5. **Harness v2 protocol across all 6 simulators (`libero`, `robocasa`, `robotwin`, `robodojo`, `robolab`, `metaworld`)**:
    - **Compact feedback (F1)**: `coordinates` and `position_unit` are emitted only on `initial_observation` and whenever `frame_version` changes (e.g., RoboCasa `move_base`/`move_lift`); `execute_actions` returns compact per-item outcomes and a single top-level `final_state` with uniform rounding (`xyz` 4dp m → 2dp cm, `orientation_rpy` 3dp rad, `opening` 3dp).
-   - **Per-environment default display resolution (F2)**: When `image_size=None` (default), `libero` / `robocasa` / `metaworld` display `512×512` (preserving native `1024×1024` RGB-D for SAM3/depth), `robolab` displays `768×432` (preserving native `1280×720`), and `robotwin` (`320×240`) / `robodojo` (`640×480`) remain native.
+   - **Per-environment default display resolution (F2)**: When `image_size=None` (default), `libero` / `robocasa` / `metaworld` display `512×512` (preserving native `1024×1024` RGB-D for SAM3/depth), `robolab` displays `640×360`, and `robotwin` (`320×240`) / `robodojo` (`640×480`) remain native.
    - **Optional physical `jaw_mm` (F3)**: `--include-jaw-mm` / `OpenRequest.include_jaw_mm` exposes measured inner-pad clearance in millimetres across all 6 simulators (`state["jaw_mm"]` for single-arm, `state[arm]["jaw_mm"]` for dual-arm; unaffected by centimetre scaling).
    - **Dynamic batch compaction (F4)**: `--context-management dynamic` triggers at the token high-water mark to strip older intermediate images (`[image omitted]`) and older assistant `reasoning_content` in one batch while preserving `messages[0]` (including step=0 opening images) and full action/tool text, falling back to `base` sliding window only if still over budget.
    - **Step-0 opening images & `execute_actions(..., observe=...)` (F5)**: `POST /sessions/open` streams `step=0` all-camera PNGs via binary framing through both `SimPoolManager` and `SimPoolRouter`; `execute_actions` accepts optional `observe` (`"none"`, `"all"`, or a declared camera name) to capture post-batch RGB in one turn while keeping `view_env` for motion-free inspection.
@@ -139,23 +139,29 @@ The [ManiSkill adapter](envs/maniskill.py) supports 22 RGB-D tasks. Nineteen use
 
 #### RoboLab DROID
 
-Use Linux x86-64, Python 3.11, and a CUDA 12.8-compatible NVIDIA driver with Vulkan support (with Git LFS and FFmpeg installed):
+Use Linux x86-64, Python 3.11, and a CUDA 12.8-compatible NVIDIA driver with Vulkan support. Install Git LFS and FFmpeg. From the RPent root, check out the tested commit from [RLinf/RoboLab PR #1](https://github.com/RLinf/RoboLab/pull/1) and install it in a dedicated virtual environment. Replace the checkout and virtual environment paths with your own.
 
 ```bash
-git clone https://github.com/NVlabs/RoboLab.git /path/to/RoboLab
-git -C /path/to/RoboLab checkout b6cfcf6ccd2113c4cd216d35b33024a7d5691da
+GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/RLinf/RoboLab.git /path/to/RoboLab
+git -C /path/to/RoboLab fetch origin refs/pull/1/head
+GIT_LFS_SKIP_SMUDGE=1 git -C /path/to/RoboLab switch --detach 52061a63c25f3a8b544a33189c9b44fcf8a031b8
 git -C /path/to/RoboLab lfs pull
 python3.11 -m venv /path/to/envs/robolab
 /path/to/envs/robolab/bin/python -m pip install \
   -r requirements/rl-robolab.txt -e /path/to/RoboLab -e .
 ```
 
-Install RoboLab in editable mode so tasks resolve assets beside the source. The [DROID task catalog](../robolab/task_catalog.json) lists 120 task IDs and native instructions (`"task": {"task_name": "BananaInBowlTask", "seed": 0}`). Export `OMNI_KIT_ACCEPT_EULA=Y` (exact `"Y"`) in the simulator environment. Each worker keeps one Isaac application warm and rebuilds a seeded USD scene per episode.
+The editable install lets RoboLab load assets from the source checkout. Set `OMNI_KIT_ACCEPT_EULA: "Y"` in the RoboLab service's `env`. Use the [DROID task catalog](../robolab/task_catalog.json) to choose a task, for example `{"task": {"task_name": "BananaInBowlTask", "seed": 0}}`.
 
-Integration test:
+For independent PhysX, use the [six-simulator configuration](../../tools/rl/sim_services_6env_h100.example.yaml). Set `simulators.robolab.python` to the virtual environment's Python, `slots_per_worker` to `8`, and `RPENT_ROBOLAB_INDEPENDENT_PHYSX: "1"` under that service's `env`. Then follow [Deploying Simulator & SAM3 Pools](#deploying-simulator--sam3-pools) to start the service and check its health.
+
+Unrecorded sessions with the same task and default left-shoulder view can share a worker. The independent backend renders the left-shoulder and wrist cameras at `768×432` on visual requests. Use `image_size: 768` in the session request for `768×432` output images.
+
+To test a single session from the RPent root, replace `RPENT_ROBOLAB_GPU=4` with the NVIDIA GPU index to use.
 
 ```bash
-RPENT_RUN_ROBOLAB_INTEGRATION=1 RPENT_ROBOLAB_GPU=4 \
+/path/to/envs/robolab/bin/python -m pip install pytest
+OMNI_KIT_ACCEPT_EULA=Y RPENT_RUN_ROBOLAB_INTEGRATION=1 RPENT_ROBOLAB_GPU=4 \
   /path/to/envs/robolab/bin/python -m pytest -s -q tests/e2e_tests/robolab
 ```
 
