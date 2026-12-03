@@ -145,6 +145,9 @@ simulators:
       PRIVACY_CONSENT: Y
       # Uncomment for Stage 3 50/50 over_shoulder_left / over_shoulder_right randomization:
       # RPENT_ROBOLAB_RANDOMIZE_SHOULDER: "1"
+      # Requires a RoboLab checkout with IndependentRoboLab.
+      # Uses independent PhysX for unrecorded left-shoulder sessions at 768x432.
+      # RPENT_ROBOLAB_INDEPENDENT_PHYSX: "1"
       VK_ICD_FILENAMES: /etc/vulkan/icd.d/nvidia_icd.json
       RPENT_ISAAC_KIT_ARGS: >-
         --/rtx/verifyDriverVersion/enabled=false

@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -37,6 +37,9 @@ from rpent.utils.logging import get_logger  # noqa: E402
 from rpent.utils.rpc import RpcFacade  # noqa: E402
 from rpent.utils.rpc.main_thread_serve import MainThreadServeMixin  # noqa: E402
 from rpent.utils.transforms import compose_transforms, rotation_from_wxyz  # noqa: E402
+
+if TYPE_CHECKING:
+    from robolab.core.environments.independent import IndependentRoboLab
 
 logger = get_logger(__name__)
 
@@ -62,12 +65,15 @@ _COMMON_KIT_FLAGS = (
 # cleanly on moving wrist cameras and eliminate first-frame speckle noise.
 _RENDER_FLUSH_FRAMES = 3
 _MIN_COHORT_ENV_SPACING = 15.0
+_INDEPENDENT_RENDER_SIZE = (768, 432)
 
 
 def _resolve_render_quality(render_quality: str | None) -> str:
     value = (
-        render_quality or os.environ.get("RPENT_RENDER_QUALITY") or "fast"
-    ).strip().lower()
+        (render_quality or os.environ.get("RPENT_RENDER_QUALITY") or "fast")
+        .strip()
+        .lower()
+    )
     if value not in ("high", "fast"):
         raise ValueError(
             f"Invalid RoboLab render_quality={value!r}; expected 'high' or 'fast'"
@@ -334,6 +340,7 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
         slot_id: int = 0,
         runtime: RoboLabEpisodeRuntime | None = None,
         effective_slots: int = 1,
+        independent: IndependentRoboLab | None = None,
     ) -> None:
         from pxr import UsdGeom
 
@@ -342,14 +349,26 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
         self.slot_id = int(slot_id)
         self.effective_slots = int(effective_slots)
         self._runtime = runtime
+        self._independent = independent is not None
+        self._env_index = 0 if self._independent else self.slot_id
+        self._camera_scene = independent.scene if independent is not None else env.scene
+        self._subtask_progress = None
+        if self._independent and env.cfg.subtasks:
+            from robolab.core.task.subtask_state_machine import SubtaskStateMachine
+
+            self._subtask_progress = SubtaskStateMachine(
+                env,
+                subtasks=env.cfg.subtasks,
+                objects_in_scene=env.cfg.contact_object_list,
+            )
         self.cameras = tuple(cameras)
         self.meta = {
             **meta,
             "cameras": list(self.cameras),
             "camera_dimensions": {
                 name: {
-                    "height": int(env.scene[name].data.output["rgb"].shape[1]),
-                    "width": int(env.scene[name].data.output["rgb"].shape[2]),
+                    "height": int(self._camera_scene[name].cfg.height),
+                    "width": int(self._camera_scene[name].cfg.width),
                 }
                 for name in self.cameras
             },
@@ -364,7 +383,7 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
         self._finger_index = self.robot.joint_names.index("finger_joint")
         self._pad_offsets = _pad_offsets(self.robot.cfg.spawn.usd_path)
         self._calibration = self._measure_calibration()
-        wrist = _prim(env, env.cfg.scene.wrist_cam, slot_id=self.slot_id)
+        wrist = _prim(env, env.cfg.scene.wrist_cam, slot_id=self._env_index)
         if wrist.GetParent().GetName() != "base_link":
             raise ValueError("RoboLab wrist_cam must be attached to the DROID flange")
         # USD matrices use row vectors. Read the fixed camera transform once.
@@ -398,7 +417,7 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
 
     def _root_pose(self) -> tuple[np.ndarray, np.ndarray]:
         data = self.robot.data
-        idx = self.slot_id
+        idx = self._env_index
         return (
             _numpy(data.root_pos_w[idx]),
             rotation_from_wxyz(_numpy(data.root_quat_w[idx])).as_matrix(),
@@ -407,7 +426,7 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
     def _measure_calibration(self) -> dict[str, Any]:
         index = self._body_indices["panda_link0"]
         data = self.robot.data
-        idx = self.slot_id
+        idx = self._env_index
         motion = self.get_motion_state()
         flange = rotation_from_wxyz(motion["flange_quaternion_wxyz"]).as_matrix()
         pads = motion["pad_centres_world_m"]
@@ -415,7 +434,9 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
         return {
             "coordinate_calibration": {
                 "base_xyz": _numpy(data.body_pos_w[idx, index]).tolist(),
-                "base_rotation": rotation_from_wxyz(_numpy(data.body_quat_w[idx, index]))
+                "base_rotation": rotation_from_wxyz(
+                    _numpy(data.body_quat_w[idx, index])
+                )
                 .as_matrix()
                 .tolist(),
                 "table_top_xyz": _table_top(self.env, slot_id=idx).tolist(),
@@ -431,16 +452,22 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
         }
 
     def get_status(self) -> dict[str, Any]:
-        verdict = self.env.get_env_results()[self.slot_id]["success"]
+        verdict = self.env.get_env_results()[self._env_index]["success"]
         status = episode_status(
             self.step_count, self.meta["max_episode_steps"], verdict
         )
-        status["score"] = _read_subtask_score(self.env, self.slot_id)
+        if self._subtask_progress is not None:
+            score = self._subtask_progress.get_total_score()
+            status["score"] = (
+                float(np.clip(score, 0.0, 1.0)) if np.isfinite(score) else 0.0
+            )
+        else:
+            status["score"] = _read_subtask_score(self.env, self._env_index)
         return status
 
     def get_motion_state(self) -> dict[str, Any]:
         data = self.robot.data
-        idx = self.slot_id
+        idx = self._env_index
         indices = [self._body_indices[name] for name in ("base_link", *_JAWS)]
         xyz = _numpy(data.body_pos_w[idx, indices])
         quat = _numpy(data.body_quat_w[idx, indices])
@@ -458,12 +485,14 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
         }
 
     def get_obs(self) -> dict[str, Any]:
-        if self._runtime is not None:
+        if self._independent:
+            self.env.render_visual_observation()
+        elif self._runtime is not None:
             self._runtime.flush_render_if_dirty()
         idx = self.slot_id
         frames = {}
         for name in self.cameras:
-            data = self.env.scene[name].data
+            data = self._camera_scene[name].data
             camera_to_world = np.eye(4)
             if name == "wrist_cam":
                 # IsaacLab 2.2 reads camera poses from USD, which retains the
@@ -471,9 +500,11 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
                 index = self._body_indices["base_link"]
                 robot = self.robot.data
                 camera_to_world[:3, :3] = rotation_from_wxyz(
-                    _numpy(robot.body_quat_w[idx, index])
+                    _numpy(robot.body_quat_w[self._env_index, index])
                 ).as_matrix()
-                camera_to_world[:3, 3] = _numpy(robot.body_pos_w[idx, index])
+                camera_to_world[:3, 3] = _numpy(
+                    robot.body_pos_w[self._env_index, index]
+                )
                 camera_to_world = compose_transforms(
                     camera_to_world, self._wrist_in_flange
                 )
@@ -533,6 +564,11 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
                     action[None, :], dtype=torch.float32, device=self.env.device
                 )
             )
+            if self._subtask_progress is not None:
+                if int(self.env.episode_length_buf[0]) == 0:
+                    self._subtask_progress.reset()
+                else:
+                    self._subtask_progress.step()
         self.step_count += 1
         return self.get_motion_state()
 
@@ -603,6 +639,9 @@ class RoboLabEpisodeRuntime:
         os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
         self._render_quality = _resolve_render_quality(render_quality)
         self._slots_per_worker = max(1, int(slots_per_worker))
+        self._independent_physx = (
+            os.environ.get("RPENT_ROBOLAB_INDEPENDENT_PHYSX") == "1"
+        )
         self._default_render_size = (
             (640, 360) if self._render_quality == "fast" else (768, 432)
         )
@@ -633,6 +672,7 @@ class RoboLabEpisodeRuntime:
             kit_args=kit_args,
         ).app
         self._scene: Any = None
+        self._independent: IndependentRoboLab | None = None
         self._scene_key: tuple[Any, ...] | None = None
         self._scene_num_envs: int = 0
         self._active_cameras: tuple[str, ...] = CAMERAS
@@ -732,7 +772,9 @@ class RoboLabEpisodeRuntime:
         flange_xyz = _numpy(robot.data.body_pos_w[slot_id, base_idx])
         flange_quat = _numpy(robot.data.body_quat_w[slot_id, base_idx])
         root_xyz = _numpy(robot.data.root_pos_w[slot_id])
-        root_rot = rotation_from_wxyz(_numpy(robot.data.root_quat_w[slot_id])).as_matrix()
+        root_rot = rotation_from_wxyz(
+            _numpy(robot.data.root_quat_w[slot_id])
+        ).as_matrix()
         native_close = float(_numpy(robot.data.joint_pos[slot_id, finger_idx])) / (
             np.pi / 4
         )
@@ -807,9 +849,7 @@ class RoboLabEpisodeRuntime:
         import torch
 
         env = self._scene
-        other_active = [
-            s for s in self._slot_to_session if s != slot_id
-        ]
+        other_active = [s for s in self._slot_to_session if s != slot_id]
         # Fast path 1: no other slots active -> full clean reset_eval_state() + reset(seed).
         if not other_active:
             with _suppress_sim_render(env, enabled=self._defer_render):
@@ -827,10 +867,7 @@ class RoboLabEpisodeRuntime:
             return
 
         # Fast path 2: same seed as the cohort's reset AND this slot has never been stepped.
-        if (
-            self._cached_init_seed == int(seed)
-            and slot_id not in self._slot_stepped
-        ):
+        if self._cached_init_seed == int(seed) and slot_id not in self._slot_stepped:
             self._clear_slot_eval_state(env, slot_id)
             ep_len = getattr(env, "episode_length_buf", None)
             if ep_len is not None:
@@ -889,6 +926,45 @@ class RoboLabEpisodeRuntime:
     # Episode lifecycle
     # ------------------------------------------------------------------
 
+    def _open_independent_slot(
+        self, sid: str, *, task: str, seed: int, max_episode_steps: int
+    ) -> RoboLabEpisodeEnvFacade:
+        group = self._independent
+        assert group is not None
+        self.close_slot(sid)
+        slot_id = next(
+            (i for i in range(len(group.lanes)) if i not in self._slot_to_session),
+            None,
+        )
+        if slot_id is None:
+            raise RuntimeError(
+                f"RoboLab Cohort worker full ({len(group.lanes)} active slots)"
+            )
+        lane = group.lanes[slot_id]
+        lane.max_episode_length = max(
+            max_episode_steps, int(np.ceil(lane.cfg.episode_length_s / lane.step_dt))
+        )
+        lane.reset(seed)
+        facade = RoboLabEpisodeEnvFacade(
+            lane,
+            self._instruction,
+            {
+                "task": task,
+                "seed": seed,
+                "max_episode_steps": max_episode_steps,
+                "native_max_episode_steps": lane.max_episode_length,
+                "device_id": self.device,
+                "num_envs": len(group.lanes),
+                "slot_id": slot_id,
+            },
+            slot_id=slot_id,
+            effective_slots=len(group.lanes),
+            independent=group,
+        )
+        self._session_to_slot[sid] = slot_id
+        self._slot_to_session[slot_id] = sid
+        return facade
+
     def open_episode(
         self,
         *,
@@ -912,12 +988,11 @@ class RoboLabEpisodeRuntime:
 
         import copy
         import hashlib
-        import torch
 
+        import torch
         from robolab.constants import set_output_dir
         from robolab.core.environments.config import parse_env_cfg
         from robolab.core.environments.runtime import create_env
-        from robolab.core.task.instruction import instruction_text
         from robolab.registrations.droid.auto_env_registrations_abs_ik import (
             auto_register_droid_abs_ik_envs,
         )
@@ -944,14 +1019,24 @@ class RoboLabEpisodeRuntime:
             active_shoulder = "over_shoulder_left_camera"
         active_cameras = (active_shoulder, "wrist_cam")
 
-        width = int(render_width or self._default_render_size[0])
-        height = int(render_height or self._default_render_size[1])
         native_recording = save_dir is not None
         num_envs = (
             self._slots_per_worker
             if (session_id is not None and not native_recording)
             else 1
         )
+        # The independent backend in RoboLab exposes a fixed two-camera layout.
+        independent = (
+            self._independent_physx
+            and num_envs > 1
+            and active_cameras == CAMERAS
+            and render_width in (None, _INDEPENDENT_RENDER_SIZE[0])
+            and render_height in (None, _INDEPENDENT_RENDER_SIZE[1])
+        )
+        size = _INDEPENDENT_RENDER_SIZE if independent else self._default_render_size
+        width = int(render_width or size[0])
+        height = int(render_height or size[1])
+        sid = session_id or "__default__"
         scene_key = (
             task,
             active_shoulder,
@@ -959,11 +1044,20 @@ class RoboLabEpisodeRuntime:
             height,
             num_envs,
             native_recording,
+            independent,
         )
+
+        if (
+            independent
+            and self._independent is not None
+            and self._scene_key == scene_key
+        ):
+            return self._open_independent_slot(
+                sid, task=task, seed=int(seed), max_episode_steps=max_episode_steps
+            )
 
         # Warm reuse / Cohort slot allocation when scene matches!
         if self._scene is not None and self._scene_key == scene_key:
-            sid = session_id or "__default__"
             if sid in self._session_to_slot:
                 self.close_slot(sid)
             free_slots = [
@@ -1002,6 +1096,18 @@ class RoboLabEpisodeRuntime:
             )
         self._release_scene()
 
+        if independent:
+            try:
+                from robolab.core.environments.independent import IndependentRoboLab
+            except ModuleNotFoundError as exc:
+                if exc.name != "robolab.core.environments.independent":
+                    raise
+                raise RuntimeError(
+                    "Independent RoboLab PhysX requires a RoboLab source checkout "
+                    "that provides IndependentRoboLab, or disable "
+                    "RPENT_ROBOLAB_INDEPENDENT_PHYSX"
+                ) from exc
+
         try:
             if save_dir is None:
                 self._scratch = TemporaryDirectory(
@@ -1017,8 +1123,18 @@ class RoboLabEpisodeRuntime:
                 device="cuda:0",
                 seed=int(seed),
                 num_envs=num_envs,
-                use_fabric=True,
+                use_fabric=not independent,
             )
+            if independent:
+                cfg.recorders = None
+                self._independent = IndependentRoboLab(cfg)
+                self._scene_key = scene_key
+                self._instruction = _resolve_robolab_instruction(
+                    cfg.instruction, tier="specific"
+                )
+                return self._open_independent_slot(
+                    sid, task=task, seed=int(seed), max_episode_steps=max_episode_steps
+                )
             if num_envs > 1 and hasattr(cfg.scene, "env_spacing"):
                 cfg.scene.env_spacing = max(
                     float(getattr(cfg.scene, "env_spacing", 4.0) or 4.0),
@@ -1091,10 +1207,7 @@ class RoboLabEpisodeRuntime:
                         params = getattr(term, "params", None)
                         if isinstance(params, dict):
                             sc = params.get("sensor_cfg")
-                            if (
-                                getattr(sc, "name", None)
-                                == "over_shoulder_left_camera"
-                            ):
+                            if getattr(sc, "name", None) == "over_shoulder_left_camera":
                                 sc.name = "over_shoulder_right_camera"
 
             for name in active_cameras:
@@ -1130,7 +1243,6 @@ class RoboLabEpisodeRuntime:
             self._render_dirty = True
             self.flush_render_if_dirty()
 
-            sid = session_id or "__default__"
             self._session_to_slot[sid] = 0
             self._slot_to_session[0] = sid
             return RoboLabEpisodeEnvFacade(
@@ -1160,6 +1272,7 @@ class RoboLabEpisodeRuntime:
 
     def _release_scene(self) -> None:
         env, self._scene = self._scene, None
+        independent, self._independent = self._independent, None
         scratch, self._scratch = self._scratch, None
         self._scene_key = None
         self._scene_num_envs = 0
@@ -1171,6 +1284,11 @@ class RoboLabEpisodeRuntime:
         self._cached_init_rel_state = None
         self._render_dirty = True
         try:
+            if independent is not None:
+                try:
+                    _destroy_scene_cameras(independent)
+                finally:
+                    independent.close()
             if env is not None:
                 from robolab.core.environments.runtime import end_episode
                 from robolab.core.world.world_state import clear_world_cache
@@ -1185,6 +1303,8 @@ class RoboLabEpisodeRuntime:
                             env.close()
                         finally:
                             clear_world_cache()
+            if env is not None or independent is not None:
+                del independent, env
                 try:
                     import omni.usd
 
