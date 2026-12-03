@@ -1058,3 +1058,65 @@ def test_worker_close_unknown_session_id_does_not_wipe_sibling_slots() -> None:
     host.close(session_id=None)
     assert host._sessions == {}
     assert closed_sids == ["live-1", "live-2", "__WHOLE_WORKER__"]
+
+
+def test_multi_slot_close_exhausted_timeout_marks_post_drain_recycle() -> None:
+    """If all bg-close retries time out, live peers stay intact, and worker recycles once drained."""
+    from types import SimpleNamespace
+    from robots.rl.pool.manager import SimPoolManager, _WorkerHandle
+
+    async def _run() -> None:
+        mgr = SimPoolManager(
+            environment="robolab",
+            gpus=[0],
+            num_workers=1,
+            sim_python="python",
+            sam3_endpoint=None,
+            slots_per_worker=8,
+            multi_slot_close_timeout_s=0.04,
+        )
+        proc = SimpleNamespace(poll=lambda: None, pid=12349, kill=lambda: None, wait=lambda timeout=5: 0)
+        writer = SimpleNamespace(close=lambda: None)
+        worker = _WorkerHandle(
+            worker_id=9,
+            gpu=0,
+            proc=proc,
+            reader=None,  # type: ignore[arg-type]
+            writer=writer,  # type: ignore[arg-type]
+            slots_capacity=8,
+            active_sessions={"s1", "s2"},
+            active_task_key="robolab:taskA:",
+        )
+        mgr._workers.add(worker)
+        mgr._cohort_workers.add(worker)
+        mgr._sessions["s1"] = worker
+        mgr._sessions["s2"] = worker
+        replaced: list[int] = []
+
+        async def _fake_replace(handle: _WorkerHandle) -> None:
+            handle.replaced = True
+            replaced.append(handle.worker_id)
+
+        async def _fake_rpc(payload):
+            async with worker.lock:
+                return {"closed": True}
+
+        mgr._replace_worker = _fake_replace  # type: ignore[method-assign]
+        worker.rpc = _fake_rpc  # type: ignore[method-assign]
+        try:
+            # Hold lock longer than 3 * 0.04s = 0.12s so all 3 bg-close attempts time out.
+            async with worker.lock:
+                await mgr.close_session("s1")
+                await asyncio.sleep(0.20)
+                assert worker.alive is True
+                assert worker.needs_recycle is True
+                assert replaced == []  # s2 is still alive -> MUST NOT kill yet!
+            # Once s2 closes and drains worker (busy_slots == 0), worker safely recycles instead of returning to _idle.
+            await mgr.close_session("s2")
+            await asyncio.sleep(0.05)
+            assert replaced == [9]
+            assert mgr._idle.qsize() == 0
+        finally:
+            await mgr.shutdown()
+
+    asyncio.run(_run())

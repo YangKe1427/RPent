@@ -71,6 +71,7 @@ class _WorkerHandle:
     active_sessions: set[str] = field(default_factory=set)
     pending_opens: int = 0
     pending_closes: int = 0
+    needs_recycle: bool = False
     active_task_key: str | None = None
     last_task_key: str | None = None
 
@@ -780,7 +781,13 @@ class SimPoolManager:
         worker.slots_capacity = self.slots_per_worker
         ep_limit = self._episode_limit()
         reached_limit = at_limit or (0 < ep_limit <= worker.episodes)
-        if reached_limit or worker.replaced or not worker.alive or worker.proc.poll() is not None:
+        if (
+            reached_limit
+            or getattr(worker, "needs_recycle", False)
+            or worker.replaced
+            or not worker.alive
+            or worker.proc.poll() is not None
+        ):
             asyncio.create_task(self._replace_worker(worker))
             self._slot_notify.set()
             return True
@@ -958,46 +965,68 @@ class SimPoolManager:
         self, worker: _WorkerHandle, sid: str, *, at_limit: bool
     ) -> None:
         """Drain a multi-slot session close in the background without killing live cohort peers."""
+        max_attempts = 3
         try:
-            if worker.replaced or not worker.alive or worker.proc.poll() is not None:
-                if not worker.replaced:
-                    asyncio.create_task(self._replace_worker(worker))
-                return
-            await asyncio.wait_for(
-                worker.rpc({"op": "close", "session_id": sid}),
-                timeout=self.multi_slot_close_timeout_s,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            is_dead = (
-                worker.replaced
-                or not worker.alive
-                or worker.proc.poll() is not None
-                or _is_transport_disconnect(exc)
-            )
-            if is_dead:
-                logger.warning(
-                    "SimPoolManager(%s) multi-slot worker %d (GPU %s) died during "
-                    "background close of %s: %r; replacing",
-                    self.environment,
-                    worker.worker_id,
-                    worker.gpu,
-                    sid,
-                    exc,
-                )
-                if not worker.replaced:
-                    asyncio.create_task(self._replace_worker(worker))
-            else:
-                logger.warning(
-                    "SimPoolManager(%s) multi-slot worker %d (GPU %s) background close "
-                    "of %s timed out/errored while process alive (%r); keeping live cohort worker",
-                    self.environment,
-                    worker.worker_id,
-                    worker.gpu,
-                    sid,
-                    exc,
-                )
+            for attempt in range(1, max_attempts + 1):
+                if worker.replaced or not worker.alive or worker.proc.poll() is not None:
+                    if not worker.replaced:
+                        asyncio.create_task(self._replace_worker(worker))
+                    return
+                try:
+                    await asyncio.wait_for(
+                        worker.rpc({"op": "close", "session_id": sid}),
+                        timeout=self.multi_slot_close_timeout_s,
+                    )
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    is_dead = (
+                        worker.replaced
+                        or not worker.alive
+                        or worker.proc.poll() is not None
+                        or _is_transport_disconnect(exc)
+                    )
+                    if is_dead:
+                        logger.warning(
+                            "SimPoolManager(%s) multi-slot worker %d (GPU %s) died during "
+                            "background close of %s: %r; replacing",
+                            self.environment,
+                            worker.worker_id,
+                            worker.gpu,
+                            sid,
+                            exc,
+                        )
+                        if not worker.replaced:
+                            asyncio.create_task(self._replace_worker(worker))
+                        return
+                    is_timeout = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
+                    if is_timeout and attempt < max_attempts and not self._sleeping:
+                        logger.warning(
+                            "SimPoolManager(%s) multi-slot worker %d (GPU %s) background close "
+                            "of %s timed out waiting for lock (attempt %d/%d); retrying without killing live cohort",
+                            self.environment,
+                            worker.worker_id,
+                            worker.gpu,
+                            sid,
+                            attempt,
+                            max_attempts,
+                        )
+                        continue
+                    # Never kill live cohort peers, but mark worker for safe post-drain
+                    # recycle so an unclosed subprocess slot cannot block a later scene switch.
+                    worker.needs_recycle = True
+                    logger.warning(
+                        "SimPoolManager(%s) multi-slot worker %d (GPU %s) background close "
+                        "of %s timed out/errored while process alive (%r); keeping live cohort worker "
+                        "and scheduling post-drain recycle",
+                        self.environment,
+                        worker.worker_id,
+                        worker.gpu,
+                        sid,
+                        exc,
+                    )
+                    return
         finally:
             worker.pending_closes = max(0, worker.pending_closes - 1)
             if not worker.replaced and worker.alive and worker.proc.poll() is None:
